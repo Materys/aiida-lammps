@@ -1,0 +1,37 @@
+results:
+  distance_units: Angstroms
+  energy: -17.9
+  energy_units: eV
+  errors: []
+  parser_class: MdParser
+  time_units: picoseconds
+  units_style: metal
+  warnings: ''
+system_data:
+  array|etotal:
+  - 19
+  array|stage_id:
+  - 19
+  array|step:
+  - 19
+  array|temp:
+  - 19
+  units_style: metal
+trajectory_data:
+  array|cells:
+  - 21
+  - 3
+  - 3
+  array|positions:
+  - 21
+  - 4
+  - 3
+  array|steps:
+  - 21
+  array|times:
+  - 21
+  symbols:
+  - Ga
+  - Ga
+  - N
+  - N
