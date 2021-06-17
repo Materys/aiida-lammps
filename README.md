@@ -5,7 +5,7 @@
 
 # AiiDA LAMMPS plugin
 
-This a LAMMPS plugin for [AiiDA](http://aiida-core.readthedocs.io/).
+A LAMMPS plugin for the [AiiDA](http://aiida-core.readthedocs.io/) framework.
 This plugin contains 4 code types:
 
 - `lammps.forces`: Atomic single-point forces calculation
