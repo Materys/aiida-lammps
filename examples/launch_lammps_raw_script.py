@@ -8,6 +8,7 @@ import io
 import textwrap
 
 from aiida import engine, orm, plugins
+import requests
 
 script = orm.SinglefileData(
     io.StringIO(
@@ -44,22 +45,11 @@ script = orm.SinglefileData(
         )
     )
 )
-data = orm.SinglefileData(
-    io.StringIO(
-        textwrap.dedent(
-            """
-            LAMMPS data file from restart file: timestep = 5000, procs = 1
-
-            32000 atoms
-            27723 bonds
-            40467 angles
-            56829 dihedrals
-            1034 impropers
-            ...
-            """
-        )
-    )
+request = requests.get(
+    "https://raw.githubusercontent.com/lammps/lammps/develop/bench/data.rhodo",
+    timeout=20,
 )
+data = SinglefileData(io.StringIO(request.text))
 
 builder = plugins.CalculationFactory("lammps.raw").get_builder()
 builder.code = orm.load_code("lammps-23.06.2022@localhost")
@@ -69,4 +59,4 @@ builder.filenames = {"data": "data.rhodo"}
 builder.metadata.options = {"resources": {"num_machines": 1}}
 _, node = engine.run_get_node(builder)
 
-print(f"Calculation node: {submission_node}")
+print(f"Calculation node: {node}")
