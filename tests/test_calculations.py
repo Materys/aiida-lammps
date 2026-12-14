@@ -1,364 +1,178 @@
-"""Test the aiida-lammps calculations."""
+"""Tests for the v2 LammpsBaseCalculation: golden input.in, validation errors, restarts."""
 
-import copy
+import os
 
-from aiida import orm
-from aiida.common import AttributeDict
-from aiida.engine import run_get_node
-from aiida.plugins import CalculationFactory
-import jsonschema.exceptions
-import numpy as np
 import pytest
+from aiida import orm
+from aiida.common.exceptions import InputValidationError, ValidationError
+from aiida.common.folders import SandboxFolder
+from aiida.engine.utils import instantiate_process
+from aiida.manage.manager import get_manager
 
-from . import utils as tests
+from aiida_lammps.calculations.base import LammpsBaseCalculation
 
 
-def test_restart_conflict_error(
-    parameters_minimize,
-    generate_calc_job,
-    aiida_local_code_factory,
-    get_potential_fe_eam,
-    generate_structure,
-):
-    """Test the behaviour when one requests the storage of the restart without printing it"""
-
-    parameters = parameters_minimize
-    del parameters["restart"]
-
+def _make_process(lammps_code, structure_al, potential_lj, base_commands, settings=None, **extra):
+    runner = get_manager().get_runner()
     inputs = {
-        "code": aiida_local_code_factory("lammps.base", "bash"),
-        "structure": generate_structure,
-        "potential": get_potential_fe_eam,
-        "parameters": orm.Dict(parameters),
-        "metadata": {"options": {"resources": {"num_machines": 1}}},
-        "settings": orm.Dict(dict={"store_restart": True}),
-    }
-
-    with pytest.raises(
-        ValueError,
-        match=r"To store the restartfile one needs to indicate that either the final or intermediate restartfiles must be printed",
-    ):
-        generate_calc_job("lammps.base", inputs)
-
-
-def test_parameters_conflict_error(
-    parameters_minimize,
-    parameters_md_npt,
-    generate_calc_job,
-    aiida_local_code_factory,
-    get_potential_fe_eam,
-    generate_structure,
-):
-    """Test the behaviour when conflicting runs are given to the calculation"""
-    parameters = parameters_minimize
-    parameters["md"] = parameters_md_npt["md"]
-
-    inputs = {
-        "code": aiida_local_code_factory("lammps.base", "bash"),
-        "structure": generate_structure,
-        "potential": get_potential_fe_eam,
-        "parameters": orm.Dict(parameters),
+        "code": lammps_code,
+        "structure": structure_al,
+        "potential": potential_lj,
+        "parameters": orm.Dict({"commands": base_commands}),
         "metadata": {"options": {"resources": {"num_machines": 1}}},
     }
+    if settings is not None:
+        inputs["settings"] = orm.Dict(settings)
+    inputs.update(extra)
+    return instantiate_process(runner, LammpsBaseCalculation, **inputs)
 
-    with pytest.raises(
-        jsonschema.exceptions.ValidationError,
-    ):
-        generate_calc_job("lammps.base", inputs)
+
+def _prepare(process):
+    folder = SandboxFolder()
+    calcinfo = process.prepare_for_submission(folder)
+    return folder, calcinfo
 
 
-@pytest.mark.lammps_call
-@pytest.mark.parametrize(
-    "parameters",
-    [
-        ("parameters_minimize"),
-        ("parameters_minimize_groups"),
-        ("parameters_md_nve"),
-        ("parameters_md_nvt"),
-        ("parameters_md_npt"),
-    ],
-)
-def test_lammps_base(
-    db_test_app,
-    generate_structure,
-    get_potential_fe_eam,
-    parameters,
-    request,
-    data_regression,
-    ndarrays_regression,
-):
-    """
-    Set of tests for the lammps.base calculation
+def _read(folder, name):
+    with folder.open(name) as handle:
+        return handle.read()
 
-    :param db_test_app: set of function to setup test profiles
-    :param generate_structure: structure used for the tests
-    :type generate_structure: orm.StructureDate
-    """
-    # pylint: disable=too-many-arguments, too-many-locals
 
-    calc_plugin = "lammps.base"
-    code = db_test_app.get_or_create_code(calc_plugin)
-
-    calculation = CalculationFactory(calc_plugin)
-
-    inputs = AttributeDict()
-    inputs.code = code
-    inputs.metadata = tests.get_default_metadata()
-    inputs.structure = generate_structure
-    inputs.potential = get_potential_fe_eam
-    inputs.parameters = orm.Dict(dict=request.getfixturevalue(parameters))
-
-    results, node = run_get_node(calculation, **inputs)
-
-    assert node.exit_status == 0, "calculation ended in non-zero state"
-
-    assert "results" in results, 'the "results" node not present'
-
-    _results = results["results"].get_dict()
-    if (
-        "compute_variables" in _results
-        and "steps_per_second" in _results["compute_variables"]
-    ):
-        del _results["compute_variables"]["steps_per_second"]
-
-    # Removing the line of code that produces the warning as it changes with the lammps version
-    if "compute_variables" in _results and "warnings" in _results["compute_variables"]:
-        for index, entry in enumerate(_results["compute_variables"]["warnings"]):
-            _results["compute_variables"]["warnings"][index] = (
-                entry.split("(src")[0].strip() if "(src" in entry else entry
-            )
-
-    assert "trajectories" in results, 'the "trajectories" node is not present'
-
-    _trajectories_steps = {
-        key: results["trajectories"].get_step_data(key).atom_fields
-        for key in range(len(results["trajectories"].time_steps))
-    }
-
-    data_regression.check(
-        tests.recursive_round(
-            {
-                "results": _results,
-                "trajectories_attributes": results["trajectories"].base.attributes.all,
-                "trajectories_steps": _trajectories_steps,
-            },
-            2,
-            apply_lists=True,
-        )
+def test_prepare_for_submission_golden(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+    process = _make_process(lammps_code, structure_al, potential_lj, base_commands)
+    folder, calcinfo = _prepare(process)
+    input_in = _read(folder, "input.in")
+    expected = (
+        "units metal\n"
+        "atom_style atomic\n"
+        "boundary p p p\n"
+        "read_data structure.dat\n"
+        "pair_style lj/cut 2.5\n"
+        "pair_coeff * * 0.1 1.0\n"
+        "run 20\n"
+        "dump aiida_traj all custom 100 aiida_trajectory.bin id type x y z\n"
     )
+    assert input_in == expected
+    # structure and potential files written
+    assert "structure.dat" in folder.get_content_list()
+    assert "potential.dat" in folder.get_content_list()
+    structure_dat = _read(folder, "structure.dat")
+    assert "4 atoms" in structure_dat
+    assert "potential.dat" in folder.get_content_list()
+    # cmdline: -in first, no -mdi/-in/-pk from settings
+    assert calcinfo.codes_info[0].cmdline_params == ["-in", "input.in"]
+    assert calcinfo.codes_info[0].stdout_name == "lammps.out"
+    # retrieve list contains log + the default dump
+    assert "log.lammps" in calcinfo.retrieve_list
+    assert "aiida_trajectory.bin" in calcinfo.retrieve_list
 
-    assert (
-        "time_dependent_computes" in results
-    ), 'the "time_dependent_computes" node is not present'
 
-    _msg = "No time dependent computes obtained even when expected"
-    assert len(results["time_dependent_computes"].get_arraynames()) > 0, _msg
+def test_schema_version_precedence_in_calc(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+    process = _make_process(
+        lammps_code, structure_al, potential_lj, base_commands,
+        settings={"schema_version": "lammps-13Nov2026", "additional_cmdline_params": ["-mdi", "evil", "-log", "none"]},
+    )
+    folder, calcinfo = _prepare(process)
+    assert calcinfo.codes_info[0].cmdline_params == ["-in", "input.in", "-log", "none"]
 
-    _time_dependent_computes = {
-        key: results["time_dependent_computes"].get_array(key)
-        for key in results["time_dependent_computes"].get_arraynames()
-    }
 
-    ndarrays_regression.check(_time_dependent_computes)
+def test_denylist_rejected_at_instantiation(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+    commands = [*base_commands, {"command": "shell", "args": ["rm -rf /"]}]
+    with pytest.raises(ValueError, match="denylisted"):
+        _make_process(lammps_code, structure_al, potential_lj, commands)
+
+
+def test_denylist_allowed_with_flag(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+    commands = [*base_commands, {"command": "shell", "args": ["echo", "hi"]}]
+    process = _make_process(lammps_code, structure_al, potential_lj, commands, allow_unsafe_commands=orm.Bool(True))
+    folder, _ = _prepare(process)
+    assert "shell echo hi" in _read(folder, "input.in")
+
+
+def test_cwe78_injection_rejected_at_instantiation(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+    commands = [
+        *base_commands,
+        {"command": "dump", "args": ["d1", "all", "custom", "10", 'x";id > pwned.txt;".gz', "id", "x", "y", "z"]},
+    ]
+    with pytest.raises(ValueError):
+        _make_process(lammps_code, structure_al, potential_lj, commands)
+
+
+def test_mliap_requires_potentials_flag(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+    commands = [
+        {"command": "units", "args": ["metal"]},
+        {"command": "atom_style", "args": ["atomic"]},
+        {"command": "pair_style", "args": ["mliap", "unified", "potential.dat"]},
+    ]
+    with pytest.raises(ValueError, match="allow_unsafe_potentials"):
+        _make_process(lammps_code, structure_al, potential_lj, commands)
+
+
+def test_restart_rewrites_command_list(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+    restart = orm.SinglefileData(os.path.join(os.path.dirname(__file__), "fixtures", "ok", "traj.bin"))
+    restart.store()
+    process = _make_process(lammps_code, structure_al, potential_lj, base_commands, input_restartfile=restart)
+    folder, calcinfo = _prepare(process)
+    input_in = _read(folder, "input.in")
+    assert "read_restart lammps.restart" in input_in
+    assert "read_data structure.dat" not in input_in
+    assert "reset_timestep 0" in input_in
+    # restart file copied locally
+    assert any(entry[2] == "lammps.restart" for entry in calcinfo.local_copy_list)
+
+
+def test_species_mismatch_rejected(aiida_profile, lammps_code, structure_al, base_commands):
+    import io
+    from aiida_lammps.data.potential import LammpsPotentialData
+
+    bad_potential = LammpsPotentialData.from_file(
+        io.BytesIO(b"species: Fe\n"), pair_style="lj/cut", species=["Fe"], filename="fe.txt"
+    )
+    with pytest.raises(ValueError, match="not in the potential"):
+        _make_process(lammps_code, structure_al, bad_potential, base_commands)
+
+
+def test_entry_point_evicted_raw():
+    from aiida.plugins import CalculationFactory
+
+    assert CalculationFactory("lammps.base")
+    with pytest.raises(Exception):
+        CalculationFactory("lammps.raw")
 
 
 @pytest.mark.lammps_call
-@pytest.mark.parametrize(
-    "parameters,restart_parameters",
-    [
-        (
-            "parameters_md_npt",
-            "parameters_restart_full",
-        ),
-        (
-            "parameters_md_npt",
-            "parameters_restart_full_no_storage",
-        ),
-        (
-            "parameters_md_npt",
-            "parameters_restart_final",
-        ),
-        (
-            "parameters_md_npt",
-            "parameters_restart_intermediate",
-        ),
-    ],
-)
-def test_lammps_restart_generation(
-    db_test_app,
-    generate_structure,  # pylint: disable=redefined-outer-name
-    get_potential_fe_eam,  # pylint: disable=redefined-outer-name
-    parameters,
-    restart_parameters,
-    request,
-):
-    """Test the generation of the restart file as well as running using a previous restartfile"""
-    calc_plugin = "lammps.base"
-    code = db_test_app.get_or_create_code(calc_plugin)
+def test_end_to_end_run_with_real_lammps(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+    """Full engine run against the real LAMMPS executable; produces a binary trajectory."""
+    import os
+    import shutil
 
-    calculation = CalculationFactory(calc_plugin)
+    if shutil.which("lmp_serial") is None and not os.path.exists(lammps_code.filepath_executable):
+        pytest.skip("no LAMMPS executable available")
+    from aiida.engine import run_get_node
 
-    parameters = request.getfixturevalue(parameters)
+    commands = [
+        *[c for c in base_commands if c["command"] != "run"],
+        {"command": "dump", "args": ["d1", "all", "custom", "5", "traj.bin", "id", "type", "x", "y", "z"]},
+        {"command": "run", "args": ["20"]},
+    ]
+    result, node = run_get_node(
+        LammpsBaseCalculation,
+        code=lammps_code,
+        structure=structure_al,
+        potential=potential_lj,
+        parameters=orm.Dict({"commands": commands}),
+        metadata={"options": {"resources": {"num_machines": 1}, "max_wallclock_seconds": 300}},
+    )
+    assert node.exit_status == 0, node.exit_message
+    assert "results" in node.outputs
+    assert "trajectory" in node.outputs
+    from aiida_lammps.data.binary_trajectory import LammpsBinaryTrajectory
 
-    restart_parameters = request.getfixturevalue(restart_parameters)
-
-    parameters.restart = restart_parameters.restart
-
-    inputs = AttributeDict()
-    inputs.code = code
-    inputs.metadata = tests.get_default_metadata()
-    inputs.structure = generate_structure
-    inputs.potential = get_potential_fe_eam
-    inputs.parameters = orm.Dict(dict=parameters)
-
-    if "settings" in restart_parameters:
-        inputs.settings = orm.Dict(dict=restart_parameters.settings)
-
-    results, node = run_get_node(calculation, **inputs)
-
-    assert node.exit_status == 0, "calculation ended in non-zero state"
-
-    for _node in ["results", "retrieved", "remote_folder"]:
-        assert _node in results, f"the '{_node}' node it not present"
-
-    # Check that the restartfile is stored
-    if restart_parameters.get("settings", {}).get("store_restart", False):
-        assert "restartfile" in results, "The restartfile is not found"
-        if restart_parameters.restart.get("print_final", False):
-            _msg = "The restartfile is not in the retrieved folder"
-            assert (
-                node.get_option("restart_filename")
-                in results["retrieved"].base.repository.list_object_names()
-            ), _msg
-    else:
-        # Check that if the file was not asked to be stored that it is not stored
-        assert (
-            "restartfile" not in results
-        ), "The restartfile is stored even when it was not requested"
-        if restart_parameters.restart.get("print_final", False):
-            _msg = "The restartfile is in the retrieved folder even when it was not requested"
-            assert (
-                node.get_option("restart_filename")
-                not in results["retrieved"].base.repository.list_object_names()
-            ), _msg
-
-    # Check that the final restartfile is printed
-    if restart_parameters.restart.get("print_final", False):
-        _msg = "The restartfile was not created by the lammps calculation"
-        assert (
-            node.get_option("restart_filename") in results["remote_folder"].listdir()
-        ), _msg
-
-    # Check that the intermediate restartfiles are printed
-    if restart_parameters.restart.get("print_intermediate", False):
-        restartfiles = [
-            entry
-            for entry in results["remote_folder"].listdir()
-            if node.get_option("restart_filename") in entry
-        ]
-        _msg = (
-            "The intermediate restartfiles were not created by the lammps calculation"
-        )
-        assert len(restartfiles) > 0, _msg
-
-    # Remove the velocity if present so that the simulation is not shaken at the start. This allows
-    # for comparison between parameters from initial and final steps
-    _parameters = copy.deepcopy(parameters)
-    if "velocity" in _parameters["md"]:
-        del _parameters["md"]["velocity"]
-
-    # Set the parameters for the restart calculation
-    inputs_restart = AttributeDict()
-    inputs_restart.code = code
-    inputs_restart.metadata = tests.get_default_metadata()
-    inputs_restart.structure = generate_structure
-    inputs_restart.potential = get_potential_fe_eam
-    inputs_restart.parameters = orm.Dict(dict=_parameters)
-
-    # Add the appropriate restart input for the calculation
-    if restart_parameters.get("settings", {}).get("store_restart", False):
-        inputs_restart.input_restartfile = results["restartfile"]
-    else:
-        inputs_restart.parent_folder = results["remote_folder"]
-
-    # Add the appropriate restart setting
-    if "settings" in restart_parameters:
-        inputs_restart.settings = orm.Dict(dict=restart_parameters.settings)
-
-    # run the restart calculation
-    results_restart, node_restart = run_get_node(calculation, **inputs_restart)
-
-    # Check that the restart calculation ended properly
-    assert node_restart.exit_status == 0, "calculation ended in non-zero state"
-
-    # Check that the last step of the initial calculation and the initial step of the restart match
-    # This should happen if one runs with the same version of lammps in the same hardware
-    for _name in results_restart["time_dependent_computes"].get_arraynames():
-        if _name.lower() not in ["step"]:
-            _msg = f"The initial value of the restart compute '{_name}' is not equal to the last step of the input"
-            assert np.isclose(
-                results_restart["time_dependent_computes"].get_array(_name)[0],
-                results["time_dependent_computes"].get_array(_name)[-1],
-            ), _msg
-
-    # Check that the initial structure from the relax and the final structure from the input match
-    _msg = "The initial cell from the restart does not match the final cell"
-    assert np.allclose(
-        results_restart["trajectories"].get_step_structure(0).get_ase().cell,
-        results["trajectories"].get_step_structure(-1).get_ase().cell,
-    ), _msg
-
-    _msg = "The atomic positions from the restart does not match the final atomic positions"
-    assert np.allclose(
-        results_restart["trajectories"]
-        .get_step_structure(0)
-        .get_ase()
-        .get_scaled_positions(),
-        results["trajectories"].get_step_structure(-1).get_ase().get_scaled_positions(),
-    ), _msg
-
-
-def test_lammps_base_settings_invalid(
-    generate_calc_job,
-    aiida_local_code_factory,
-    generate_structure,
-    get_potential_fe_eam,
-    parameters_minimize,
-):
-    """Test the validation of the ``settings`` input."""
-    inputs = {
-        "code": aiida_local_code_factory("lammps.base", "bash"),
-        "structure": generate_structure,
-        "potential": get_potential_fe_eam,
-        "parameters": orm.Dict(parameters_minimize),
-        "settings": orm.Dict({"additional_cmdline_params": ["--option", 1]}),
-        "metadata": {"options": {"resources": {"num_machines": 1}}},
-    }
-
-    with pytest.raises(
-        ValueError,
-        match=r"Invalid value for `additional_cmdline_params`, should be list of strings but got.*",
-    ):
-        generate_calc_job("lammps.base", inputs)
-
-
-def test_lammps_base_settings(
-    generate_calc_job,
-    aiida_local_code_factory,
-    parameters_minimize,
-    get_potential_fe_eam,
-    generate_structure,
-):
-    """Test the ``LammpsBaseCalculation`` with the ``settings`` input."""
-
-    inputs = {
-        "code": aiida_local_code_factory("lammps.base", "bash"),
-        "parameters": orm.Dict(parameters_minimize),
-        "potential": get_potential_fe_eam,
-        "structure": generate_structure,
-        "settings": orm.Dict({"additional_cmdline_params": ["--option", "value"]}),
-        "metadata": {"options": {"resources": {"num_machines": 1}}},
-    }
-
-    _, calc_info = generate_calc_job("lammps.base", inputs)
-    assert calc_info.codes_info[0].cmdline_params[-2:] == ["--option", "value"]
+    traj = node.outputs.trajectory
+    assert isinstance(traj, LammpsBinaryTrajectory)
+    assert traj.number_steps == 5
+    assert traj.time_steps == [0, 5, 10, 15, 20]
+    step = traj.get_step(-1)
+    assert step["timestep"] == 20
+    assert step["natoms"] == 4
+    assert set(step["fields"]) == {"id", "type", "x", "y", "z"}

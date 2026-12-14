@@ -1,278 +1,181 @@
-"""
-Base parser for LAMMPS calculations.
+"""v2 base parser for ``lammps.base`` calculations.
 
-It takes care of parsing the lammps.out file, the trajectory file and the
-yaml file with the final value of the variables printed in the ``thermo_style``.
+Generic ``lammps.out`` parser plus producer-driven outputs:
+
+- binary trajectory ALWAYS by default (the default dump template emits
+  ``.bin``); a legacy zip trajectory only for an explicit non-``.bin`` dump
+- multiple ``dump`` commands: the primary one is the LAST in the command list
+  (preferring the last ``.bin`` dump); it becomes the ``trajectory`` output,
+  the rest stay in ``retrieved``
+- ``write_data`` in the list -> final ``StructureData`` parsed from the
+  written data file, reusing the input kinds (incl. ``properties`` on the
+  aiida-core fork)
+- restart file -> ``restartfile`` output
+- exit codes inherited from v1 (309 run error with partial results attached,
+  400 walltime, 401/402 minimize non-convergence)
 """
 
-import glob
+from __future__ import annotations
+
 import os
 import time
 from typing import Any, Union
 
+import numpy as np
 from aiida import orm
 from aiida.common import exceptions
 from aiida.parsers.parser import Parser
-import numpy as np
 
+from aiida_lammps.data.binary_trajectory import LammpsBinaryTrajectory
 from aiida_lammps.data.trajectory import LammpsTrajectory
-from aiida_lammps.parsers.parse_raw import parse_final_data, parse_outputfile
+from aiida_lammps.parsers.parse_raw import parse_outputfile
+from aiida_lammps.parsers.utils import parse_lammps_data_file
+from aiida_lammps.validation.renderer import find_dump_commands, primary_dump
+
+OUTPUT_FILENAME = "lammps.out"
+LOG_FILENAME = "log.lammps"
+RESTART_FILENAME = "lammps.restart"
 
 
 class LammpsBaseParser(Parser):
-    """
-    Base parser for LAMMPS calculations.
-
-    It takes care of parsing the lammps.out file, the trajectory file and the
-    yaml file with the final value of the variables printed in the
-    ``thermo_style``.
-    """
-
-    def __init__(self, node):
-        """Initialize the parser"""
-        # pylint: disable=useless-super-delegation
-        super().__init__(node)
+    """Parser for v2 ``lammps.base`` calculations."""
 
     def parse(self, **kwargs):
-        """
-        Parse the files produced by lammps.
-
-        It takes care of parsing the lammps.out file, the trajectory file and the
-        yaml file with the final value of the variables printed in the
-        ``thermo_style``.
-        """
-        # pylint: disable=too-many-return-statements, too-many-locals
-
-        # Get the input parameters to see if one needs to parse the restart file
-        if "parameters" in self.node.inputs:
-            parameters = self.node.inputs.parameters.get_dict()
-        else:
-            parameters = {}
-        if "settings" in self.node.inputs:
-            settings = self.node.inputs.settings.get_dict()
-        else:
-            settings = {}
-
+        # pylint: disable=too-many-return-statements, too-many-branches, too-many-locals
         try:
             out_folder = self.retrieved
         except exceptions.NotExistent:
             return self.exit_codes.ERROR_NO_RETRIEVED_FOLDER
 
         list_of_files = out_folder.base.repository.list_object_names()
-        # Check the output file
-        outputfile_filename = self.node.get_option("output_filename")
-        if outputfile_filename not in list_of_files:
+        if OUTPUT_FILENAME not in list_of_files:
             return self.exit_codes.ERROR_OUTPUT_FILE_MISSING
-        parsed_data = parse_outputfile(
-            file_contents=self.node.outputs.retrieved.base.repository.get_object_content(
-                outputfile_filename
-            )
-        )
 
-        if parsed_data["global"]["errors"]:
-            # Output the data for checking what was parsed
-            self.out("results", orm.Dict({"compute_variables": parsed_data["global"]}))
-            for entry in parsed_data["global"]["errors"]:
-                self.logger.error(f"LAMMPS emitted the error {entry}")
-                return self.exit_codes.ERROR_PARSER_DETECTED_LAMMPS_RUN_ERROR.format(
-                    error=entry
-                )
+        parsed_data = parse_outputfile(
+            file_contents=self.node.outputs.retrieved.base.repository.get_object_content(OUTPUT_FILENAME)
+        )
+        if parsed_data is None:
+            return self.exit_codes.ERROR_PARSING_OUTFILE
 
         global_data = parsed_data["global"]
         arrays = parsed_data["time_dependent"]
-        results = {"compute_variables": global_data}
+        results: dict[str, Any] = {"compute_variables": global_data}
 
         _end_file_found = "total_wall_time" in global_data
-
         if _end_file_found:
             try:
                 parsed_time = time.strptime(global_data["total_wall_time"], "%H:%M:%S")
             except ValueError:
                 pass
             else:
-                total_wall_time_seconds = (
-                    parsed_time.tm_hour * 3600
-                    + parsed_time.tm_min * 60
-                    + parsed_time.tm_sec
+                global_data["total_wall_time_seconds"] = (
+                    parsed_time.tm_hour * 3600 + parsed_time.tm_min * 60 + parsed_time.tm_sec
                 )
-                global_data["total_wall_time_seconds"] = total_wall_time_seconds
 
-        if parsed_data["global"]["warnings"]:
-            for entry in parsed_data["global"]["warnings"]:
-                self.logger.warning(f"LAMMPS emitted the warning {entry}")
+        for entry in global_data.get("warnings", []):
+            self.logger.warning(f"LAMMPS emitted the warning {entry}")
 
-        # check final variable file
-        final_variables = None
-        variables_filename = self.node.get_option("variables_filename")
-        if variables_filename not in list_of_files and _end_file_found:
-            return self.exit_codes.ERROR_FINAL_VARIABLE_FILE_MISSING
-        final_variables = parse_final_data(
-            file_contents=self.node.outputs.retrieved.base.repository.get_object_content(
-                variables_filename
-            )
-        )
-        if final_variables is None:
-            return self.exit_codes.ERROR_PARSING_FINAL_VARIABLES
+        # time-dependent computes
+        if arrays:
+            time_dependent_computes = orm.ArrayData()
+            for key, value in arrays.items():
+                _data = [val if val is not None else np.nan for val in value]
+                time_dependent_computes.set_array(key, np.array(_data))
+            self.out("time_dependent_computes", time_dependent_computes)
 
-        results.update(**final_variables)
+        # trajectory from the dump commands in the input command list
+        commands = self._input_commands()
+        self._parse_trajectory(commands, list_of_files)
 
-        # Check if there is a restartfile present
-        if "restart" in parameters:
-            _restartfile_name = self.parse_restartfile(
-                parameters=parameters,
-                list_of_files=list_of_files,
-                temp_folder=kwargs.get("retrieved_temporary_folder"),
-            )
+        # restart file
+        restart_names = [
+            e["args"][0] for e in commands if e["command"] in ("write_restart", "restart") and e["args"]
+        ]
+        for name in restart_names:
+            if name in list_of_files:
+                with self.node.outputs.retrieved.base.repository.open(name, mode="rb") as handle:
+                    self.out("restartfile", orm.SinglefileData(handle, filename=name))
+                results["compute_variables"]["restartfile_name"] = name
+                break
 
-            if _restartfile_name:
-                results["compute_variables"]["restartfile_name"] = _restartfile_name
-            if (
-                not _restartfile_name
-                and settings.get("store_restart", False)
-                and _end_file_found
-            ):
-                return self.exit_codes.ERROR_RESTART_FILE_MISSING
+        # write_data -> final structure
+        write_data_names = [e["args"][0] for e in commands if e["command"] == "write_data" and e["args"]]
+        if write_data_names and write_data_names[-1] in list_of_files:
+            content = self.node.outputs.retrieved.base.repository.get_object_content(write_data_names[-1])
+            structure = parse_lammps_data_file(content, self.node.inputs.structure)
+            self.out("structure", structure)
 
-        # Expose the results from the lammps.out outputs
+        # expose results (always, even on mid-script failure -> partial results)
         self.out("results", orm.Dict(results))
 
-        # Get the time-dependent outputs exposed as an ArrayData
-        time_dependent_computes = orm.ArrayData()
-
-        for key, value in arrays.items():
-            _data = [val if val is not None else np.nan for val in value]
-            time_dependent_computes.set_array(key, np.array(_data))
-
-        self.out("time_dependent_computes", time_dependent_computes)
-
-        # check trajectory file
-        trajectory_filename = self.node.get_option("trajectory_filename")
-        if trajectory_filename not in list_of_files and _end_file_found:
-            return self.exit_codes.ERROR_TRAJECTORY_FILE_MISSING
-        with self.node.outputs.retrieved.base.repository.open(
-            trajectory_filename
-        ) as handle:
-            lammps_trajectory = LammpsTrajectory(handle)
-
-        self.out("trajectories", lammps_trajectory)
-        self.out("structure", lammps_trajectory.get_step_structure(-1))
-
-        # check stdout
+        # stdout / stderr presence
         if self.node.get_option("scheduler_stdout") not in list_of_files:
             return self.exit_codes.ERROR_STDOUT_FILE_MISSING
-
-        # check stderr
         if self.node.get_option("scheduler_stderr") not in list_of_files:
             return self.exit_codes.ERROR_STDERR_FILE_MISSING
 
+        # LAMMPS run error: hard error with the partial results already attached
+        if global_data.get("errors"):
+            for entry in global_data["errors"]:
+                self.logger.error(f"LAMMPS emitted the error {entry}")
+            return self.exit_codes.ERROR_PARSER_DETECTED_LAMMPS_RUN_ERROR.format(
+                error=global_data["errors"][0].get("message", "unknown")
+            )
+
+        # walltime kill
         if not _end_file_found:
             return self.exit_codes.ERROR_OUT_OF_WALLTIME
 
-        # Check for the convergence of the calculation
-        if (
-            "parameters" in self.node.inputs
-            and "minimize" in self.node.inputs.parameters.get_dict()
-        ):
-            self.check_convergence(global_data=global_data)
+        # minimize convergence
+        minimize_cmds = [e for e in commands if e["command"] == "minimize"]
+        if minimize_cmds:
+            conv = self._check_convergence(minimize_cmds[-1], global_data)
+            if conv is not None:
+                return conv
 
         return None
 
-    def parse_restartfile(
-        self,
-        parameters: dict[str, Any],
-        list_of_files: list[str],
-        temp_folder: Union[os.PathLike, str, None],
-    ) -> str:
-        """
-        Parse the restartfile generated by ``LAMMPS`` and store it as a node in the database.
+    # ------------------------------------------------------------------ helpers
 
-        ``LAMMPS`` can produce several restartfiles, where some are written
-        during the simulation at regular intervals, and another that is
-        stored at the end of the simulation.
+    def _input_commands(self) -> list[dict[str, Any]]:
+        if "parameters" in self.node.inputs:
+            return self.node.inputs.parameters.get_dict().get("commands", [])
+        return []
 
-        This function tries to find which of those files are written by ``LAMMPS``
-        and then store them in the database as ``orm.SinglefileData``.
+    def _parse_trajectory(self, commands: list[dict[str, Any]], list_of_files: list[str]) -> None:
+        """Attach the primary trajectory (last dump, preferring .bin)."""
+        primary = primary_dump(commands)
+        if primary is None or len(primary["args"]) < 5:
+            return
+        filename = primary["args"][4]
+        if filename not in list_of_files:
+            return
+        field_names = primary["args"][5:]
+        if filename.endswith(".bin"):
+            with self.node.outputs.retrieved.base.repository.open(filename, mode="rb") as handle:
+                trajectory = LammpsBinaryTrajectory(handle, filename=filename, field_names=field_names)
+        else:
+            with self.node.outputs.retrieved.base.repository.open(filename) as handle:
+                trajectory = LammpsTrajectory(handle, aliases={})
+        self.out("trajectory", trajectory)
+        # legacy convenience: last-step structure for text trajectories
+        if isinstance(trajectory, LammpsTrajectory):
+            try:
+                self.out("structure", trajectory.get_step_structure(-1))
+            except Exception:  # pylint: disable=broad-except
+                pass
 
-        :param parameters: set of variables for the lammps script generation
-        :type parameters: dict
-        :param list_of_files: list of files retrieved
-        :type list_of_files: list
-        :param temp_folder: name of the temporary folder where the temporary retrieved are
-        :type temp_folder: Union[os.PathLike, str, None]
-
-        :return: Name of the found restartfile
-        :rtype: str
-        """
-        input_restart_filename = self.node.get_option("restart_filename")
-
-        restart_found = False
-
-        restart_filename = ""
-
-        if (
-            parameters.get("restart", {}).get("print_final", False)
-            and input_restart_filename in list_of_files
-        ):
-            with self.node.outputs.retrieved.base.repository.open(
-                input_restart_filename,
-                mode="rb",
-            ) as handle:
-                restart_file = orm.SinglefileData(handle)
-            self.out("restartfile", restart_file)
-            restart_found = True
-            restart_filename = input_restart_filename
-
-        if (
-            parameters.get("restart", {}).get("print_intermediate", False)
-            and not restart_found
-            and temp_folder
-        ):
-            restartfiles = glob.glob(f"{temp_folder}/{input_restart_filename}*")
-
-            if restartfiles:
-                _files = []
-                for entry in restartfiles:
-                    try:
-                        _files.append(
-                            int(
-                                entry.replace(
-                                    f"{temp_folder}/{input_restart_filename}", ""
-                                ).replace(".", "")
-                            )
-                        )
-                    except ValueError:
-                        _files.append(0)
-
-                latest_file = os.path.basename(restartfiles[np.array(_files).argmax()])
-                restart_filename = latest_file
-                with open(os.path.join(temp_folder, latest_file), mode="rb") as handle:
-                    restart_file = orm.SinglefileData(handle)
-                self.out("restartfile", restart_file)
-        return restart_filename
-
-    def check_convergence(self, global_data: dict[str, Any]):
-        """Check for the convergence of the calculation in the case of a minimization run"""
-        _etol = global_data.get("minimization", {}).get(
-            "energy_relative_difference", None
-        )
-        _ftol = global_data.get("minimization", {}).get("force_two_norm", None)
-        _stop_criterion = global_data.get("minimization", {}).get(
-            "stop_criterion", None
-        )
-
-        _input_etol = (
-            self.node.inputs.parameters.get_dict()
-            .get("minimize", {})
-            .get("energy_tolerance", None)
-        )
-        _input_ftol = (
-            self.node.inputs.parameters.get_dict()
-            .get("minimize", {})
-            .get("force_tolerance", None)
-        )
-
-        if _stop_criterion:
-            if _stop_criterion.lower() == "force tolerance" and _ftol > _input_ftol:
-                raise self.exit_codes.ERROR_FORCE_NOT_CONVERGED
-            if _stop_criterion.lower() == "energy tolerance" and _etol > _input_etol:
-                raise self.exit_codes.ERROR_ENERGY_NOT_CONVERGED
+    def _check_convergence(self, minimize_cmd: dict[str, Any], global_data: dict[str, Any]):
+        """Return an exit code if minimization did not converge, else None."""
+        args = minimize_cmd["args"]
+        _input_etol = float(args[0]) if len(args) > 0 else None
+        _input_ftol = float(args[1]) if len(args) > 1 else None
+        minimization = global_data.get("minimization", {})
+        _etol = minimization.get("energy_relative_difference")
+        _ftol = minimization.get("force_two_norm")
+        _stop = (minimization.get("stop_criterion") or "").lower()
+        if _stop == "force tolerance" and _ftol is not None and _input_ftol is not None and _ftol > _input_ftol:
+            return self.exit_codes.ERROR_FORCE_NOT_CONVERGED
+        if _stop == "energy tolerance" and _etol is not None and _input_etol is not None and _etol > _input_etol:
+            return self.exit_codes.ERROR_ENERGY_NOT_CONVERGED
+        return None

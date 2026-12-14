@@ -1,5 +1,6 @@
 """Utility functions for the handling of the input files"""
 
+import re
 from collections.abc import Iterable
 from typing import Optional, Union
 
@@ -127,6 +128,95 @@ def generate_lammps_structure(
             filestring += f" {pos[0]:20.10f} {pos[1]:20.10f} {pos[2]:20.10f}\n"
 
     return filestring, coord_transform
+
+
+def parse_lammps_data_file(content: str, input_structure: "orm.StructureData") -> "orm.StructureData":
+    """Parse a LAMMPS data file (as written by ``write_data``) into a StructureData.
+
+    The atom type ids map back to the input structure's kinds by order of first
+    appearance (the same mapping ``generate_lammps_structure`` uses), so the
+    returned structure reuses the input ``Kind`` objects -- including their
+    ``properties`` on the aiida-core fork.
+    """
+    # pylint: disable=too-many-locals, too-many-branches
+    lines = [line.rstrip() for line in content.splitlines()]
+    natoms = 0
+    ntypes = 0
+    box = None
+    tilt = None
+    masses: dict[int, float] = {}
+    atoms: list[tuple[int, list[float]]] = []
+    section = None
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        if not line or line.startswith("#"):
+            i += 1
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "atoms" and parts[0].isdigit():
+            natoms = int(parts[0])
+        elif len(parts) >= 2 and parts[1] == "atom" and parts[2] == "types":
+            ntypes = int(parts[0])
+        elif len(parts) >= 4 and parts[2:] == ["xlo", "xhi"]:
+            box = box or [0.0] * 6
+            box[0], box[1] = float(parts[0]), float(parts[1])
+        elif len(parts) >= 4 and parts[2:] == ["ylo", "yhi"]:
+            box = box or [0.0] * 6
+            box[2], box[3] = float(parts[0]), float(parts[1])
+        elif len(parts) >= 4 and parts[2:] == ["zlo", "zhi"]:
+            box = box or [0.0] * 6
+            box[4], box[5] = float(parts[0]), float(parts[1])
+        elif len(parts) >= 6 and parts[3:] == ["xy", "xz", "yz"]:
+            tilt = [float(parts[0]), float(parts[1]), float(parts[2])]
+        elif line == "Masses":
+            section = "masses"
+        elif line == "Atoms":
+            section = "atoms"
+        elif re.match(r"^[A-Z][a-z]?$", line) or line.endswith("Coeffs") or "section" in line.lower():
+            section = None
+        elif section == "masses" and len(parts) >= 2:
+            masses[int(parts[0])] = float(parts[1])
+        elif section == "atoms" and len(parts) >= 5:
+            atom_id = int(parts[0])
+            type_id = int(parts[1])
+            coords = [float(v) for v in parts[-3:]]
+            atoms.append((type_id, coords))
+        i += 1
+
+    if box is None:
+        raise ValueError("Could not parse box bounds from the data file")
+
+    # cell
+    if tilt:
+        xy, xz, yz = tilt
+        cell = [
+            [box[1] - box[0], 0.0, 0.0],
+            [xy, box[3] - box[2], 0.0],
+            [xz, yz, box[5] - box[4]],
+        ]
+    else:
+        cell = [
+            [box[1] - box[0], 0.0, 0.0],
+            [0.0, box[3] - box[2], 0.0],
+            [0.0, 0.0, box[5] - box[4]],
+        ]
+
+    # kind order by first appearance in the input structure (as the writer used)
+    kind_order: list[str] = []
+    for site in input_structure.sites:
+        if site.kind_name not in kind_order:
+            kind_order.append(site.kind_name)
+
+    # reuse the input Kind objects (incl. `properties` on the aiida-core fork)
+    structure = orm.StructureData(cell=cell)
+    for kind in input_structure.kinds:
+        structure.append_kind(kind)
+    for type_id, coords in atoms:
+        if not 1 <= type_id <= len(kind_order):
+            raise ValueError(f"Atom type id {type_id} out of range (1..{len(kind_order)}) in data file")
+        structure.append_atom(position=coords, name=kind_order[type_id - 1])
+    return structure
 
 
 def generate_header(value: str) -> str:
