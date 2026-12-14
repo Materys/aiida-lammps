@@ -268,8 +268,12 @@ class LammpsBinaryTrajectory(orm.SinglefileData):
     # ------------------------------------------------------------------ index
 
     def _content(self) -> bytes:
-        with self.base.repository.open(self.filename, mode="rb") as handle:
-            return handle.read()
+        cached = getattr(self, "_buf", None)
+        if cached is None:
+            with self.base.repository.open(self.filename, mode="rb") as handle:
+                self._buf = handle.read()
+            cached = self._buf
+        return cached
 
     def _columns_from_header(self) -> list[str]:
         buf = self._content()

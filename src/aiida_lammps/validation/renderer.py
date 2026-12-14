@@ -88,36 +88,44 @@ def ensure_read_data(
     ]
 
 
+# Action commands: the default dump must be registered before the first one so
+# it captures frames.
+ACTION_COMMANDS = frozenset({"run", "minimize"})
+
+
 def ensure_default_dump(
     commands: list[dict[str, Any]],
     dump_every: int = DEFAULT_DUMP_EVERY,
     trajectory_filename: str = DEFAULT_TRAJECTORY_FILENAME,
 ) -> list[dict[str, Any]]:
-    """Append a default binary dump if the command list has no ``dump`` command.
+    """Insert a default binary dump if the command list has no ``dump`` command.
 
-    Binary output is selected purely by the ``.bin`` filename
-    (``src/dump.cpp:105``), so the default trajectory is always binary.
+    Placed before the first action command (``run``/``minimize``) so it
+    captures frames; binary output is selected purely by the ``.bin``
+    filename (``src/dump.cpp:105``), so the default trajectory is always
+    binary.
     """
     if any(e["command"] == "dump" for e in commands):
         return commands
-    return [
-        *commands,
-        {
-            "command": "dump",
-            "args": [
-                "aiida_traj",
-                "all",
-                "custom",
-                str(dump_every),
-                trajectory_filename,
-                "id",
-                "type",
-                "x",
-                "y",
-                "z",
-            ],
-        },
-    ]
+    dump_cmd = {
+        "command": "dump",
+        "args": [
+            "aiida_traj",
+            "all",
+            "custom",
+            str(dump_every),
+            trajectory_filename,
+            "id",
+            "type",
+            "x",
+            "y",
+            "z",
+        ],
+    }
+    for i, entry in enumerate(commands):
+        if entry["command"] in ACTION_COMMANDS:
+            return [*commands[:i], dump_cmd, *commands[i:]]
+    return [*commands, dump_cmd]
 
 
 def rewrite_for_restart(

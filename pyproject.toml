@@ -88,7 +88,7 @@ pre-commit = ['pre-commit~=4.0']
 name = "aiida_lammps"
 
 [tool.flit.sdist]
-exclude = ["docs/", "tests/"]
+exclude = ["docs/", "tests/", "tools/potcheck/target/"]
 
 [tool.coverage.run]
 # Configuration of [coverage.py](https://coverage.readthedocs.io)

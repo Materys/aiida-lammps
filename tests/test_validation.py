@@ -232,11 +232,12 @@ def test_ensure_read_data_and_default_dump():
     # no read_data inserted when read_restart is present
     commands_rr = [_cmd("units", "metal"), _cmd("read_restart", "lammps.restart")]
     assert ensure_read_data(commands_rr) == commands_rr
-    commands = ensure_default_dump(commands, dump_every=50)
-    dump = commands[-1]
+    commands = ensure_default_dump([*commands, _cmd("run", "100")], dump_every=50)
+    dump = commands[-2]  # inserted before the run command
     assert dump["command"] == "dump"
     assert dump["args"][4] == "aiida_trajectory.bin"
     assert dump["args"][3] == "50"
+    assert commands[-1]["command"] == "run"
     # does not add a second dump if one exists
     commands2 = ensure_default_dump([_cmd("dump", "d1", "all", "atom", "10", "t.bin")])
     assert len([c for c in commands2 if c["command"] == "dump"]) == 1

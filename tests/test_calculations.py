@@ -52,8 +52,8 @@ def test_prepare_for_submission_golden(
         "read_data structure.dat\n"
         "pair_style lj/cut 2.5\n"
         "pair_coeff * * 0.1 1.0\n"
-        "run 20\n"
         "dump aiida_traj all custom 100 aiida_trajectory.bin id type x y z\n"
+        "run 20\n"
     )
     assert input_in == expected
     # structure and potential files written
