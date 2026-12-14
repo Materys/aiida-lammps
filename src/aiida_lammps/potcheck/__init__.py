@@ -15,10 +15,9 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+from pathlib import Path
 import subprocess
 import tempfile
-from pathlib import Path
 from typing import Any
 
 from aiida.common.exceptions import ValidationError
@@ -26,7 +25,11 @@ from aiida.common.exceptions import ValidationError
 _PACKAGE_BIN = Path(__file__).parent / "bin" / "potcheck"
 _REPO_BIN = (
     Path(__file__).parent.parent.parent.parent
-    / "tools" / "potcheck" / "target" / "release" / "potcheck"
+    / "tools"
+    / "potcheck"
+    / "target"
+    / "release"
+    / "potcheck"
 )
 
 # MLIP model families: these require allow_unsafe_potentials + scan allow.
@@ -52,7 +55,6 @@ def find_binary() -> str:
 
 def scan_bytes(data: bytes) -> dict[str, Any]:
     """Scan in-memory model-file bytes; returns the JSON report as a dict."""
-    binary = find_binary()
     with tempfile.NamedTemporaryFile(suffix=".pot", delete=False) as tmp:
         tmp.write(data)
         tmp_path = tmp.name

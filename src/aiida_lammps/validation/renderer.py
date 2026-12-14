@@ -42,9 +42,21 @@ def render_input_in(commands: list[dict[str, Any]]) -> str:
 # atom_style etc. to be set before reading the data file).
 SETUP_COMMANDS = frozenset(
     {
-        "units", "atom_style", "boundary", "dimension", "atom_modify",
-        "labelmap", "neighbor", "neigh_modify", "dielectric", "newton",
-        "processors", "suffix", "comm_style", "comm_modify", "min_style",
+        "units",
+        "atom_style",
+        "boundary",
+        "dimension",
+        "atom_modify",
+        "labelmap",
+        "neighbor",
+        "neigh_modify",
+        "dielectric",
+        "newton",
+        "processors",
+        "suffix",
+        "comm_style",
+        "comm_modify",
+        "min_style",
     }
 )
 
@@ -69,7 +81,11 @@ def ensure_read_data(
     if any(e["command"] in ("read_data", "read_restart") for e in commands):
         return commands
     pos = _setup_prefix_len(commands)
-    return [*commands[:pos], {"command": "read_data", "args": [structure_filename]}, *commands[pos:]]
+    return [
+        *commands[:pos],
+        {"command": "read_data", "args": [structure_filename]},
+        *commands[pos:],
+    ]
 
 
 def ensure_default_dump(
@@ -89,8 +105,16 @@ def ensure_default_dump(
         {
             "command": "dump",
             "args": [
-                "aiida_traj", "all", "custom", str(dump_every), trajectory_filename,
-                "id", "type", "x", "y", "z",
+                "aiida_traj",
+                "all",
+                "custom",
+                str(dump_every),
+                trajectory_filename,
+                "id",
+                "type",
+                "x",
+                "y",
+                "z",
             ],
         },
     ]
@@ -166,5 +190,7 @@ def primary_dump(commands: list[dict[str, Any]]) -> dict[str, Any] | None:
     dumps = find_dump_commands(commands)
     if not dumps:
         return None
-    bin_dumps = [d for d in dumps if len(d["args"]) >= 5 and d["args"][4].endswith(".bin")]
+    bin_dumps = [
+        d for d in dumps if len(d["args"]) >= 5 and d["args"][4].endswith(".bin")
+    ]
     return (bin_dumps or dumps)[-1]

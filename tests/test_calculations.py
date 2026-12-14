@@ -2,17 +2,18 @@
 
 import os
 
-import pytest
 from aiida import orm
-from aiida.common.exceptions import InputValidationError, ValidationError
 from aiida.common.folders import SandboxFolder
 from aiida.engine.utils import instantiate_process
 from aiida.manage.manager import get_manager
+import pytest
 
 from aiida_lammps.calculations.base import LammpsBaseCalculation
 
 
-def _make_process(lammps_code, structure_al, potential_lj, base_commands, settings=None, **extra):
+def _make_process(
+    lammps_code, structure_al, potential_lj, base_commands, settings=None, **extra
+):
     runner = get_manager().get_runner()
     inputs = {
         "code": lammps_code,
@@ -38,7 +39,9 @@ def _read(folder, name):
         return handle.read()
 
 
-def test_prepare_for_submission_golden(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+def test_prepare_for_submission_golden(
+    aiida_profile, lammps_code, structure_al, potential_lj, base_commands
+):
     process = _make_process(lammps_code, structure_al, potential_lj, base_commands)
     folder, calcinfo = _prepare(process)
     input_in = _read(folder, "input.in")
@@ -67,38 +70,73 @@ def test_prepare_for_submission_golden(aiida_profile, lammps_code, structure_al,
     assert "aiida_trajectory.bin" in calcinfo.retrieve_list
 
 
-def test_schema_version_precedence_in_calc(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+def test_schema_version_precedence_in_calc(
+    aiida_profile, lammps_code, structure_al, potential_lj, base_commands
+):
     process = _make_process(
-        lammps_code, structure_al, potential_lj, base_commands,
-        settings={"schema_version": "lammps-13Nov2026", "additional_cmdline_params": ["-mdi", "evil", "-log", "none"]},
+        lammps_code,
+        structure_al,
+        potential_lj,
+        base_commands,
+        settings={
+            "schema_version": "lammps-13Nov2026",
+            "additional_cmdline_params": ["-mdi", "evil", "-log", "none"],
+        },
     )
-    folder, calcinfo = _prepare(process)
+    _folder, calcinfo = _prepare(process)
     assert calcinfo.codes_info[0].cmdline_params == ["-in", "input.in", "-log", "none"]
 
 
-def test_denylist_rejected_at_instantiation(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+def test_denylist_rejected_at_instantiation(
+    aiida_profile, lammps_code, structure_al, potential_lj, base_commands
+):
     commands = [*base_commands, {"command": "shell", "args": ["rm -rf /"]}]
     with pytest.raises(ValueError, match="denylisted"):
         _make_process(lammps_code, structure_al, potential_lj, commands)
 
 
-def test_denylist_allowed_with_flag(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+def test_denylist_allowed_with_flag(
+    aiida_profile, lammps_code, structure_al, potential_lj, base_commands
+):
     commands = [*base_commands, {"command": "shell", "args": ["echo", "hi"]}]
-    process = _make_process(lammps_code, structure_al, potential_lj, commands, allow_unsafe_commands=orm.Bool(True))
-    folder, _ = _prepare(process)
+    process = _make_process(
+        lammps_code,
+        structure_al,
+        potential_lj,
+        commands,
+        allow_unsafe_commands=orm.Bool(True),
+    )
+    folder, _calcinfo = _prepare(process)
     assert "shell echo hi" in _read(folder, "input.in")
 
 
-def test_cwe78_injection_rejected_at_instantiation(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+def test_cwe78_injection_rejected_at_instantiation(
+    aiida_profile, lammps_code, structure_al, potential_lj, base_commands
+):
     commands = [
         *base_commands,
-        {"command": "dump", "args": ["d1", "all", "custom", "10", 'x";id > pwned.txt;".gz', "id", "x", "y", "z"]},
+        {
+            "command": "dump",
+            "args": [
+                "d1",
+                "all",
+                "custom",
+                "10",
+                'x";id > pwned.txt;".gz',
+                "id",
+                "x",
+                "y",
+                "z",
+            ],
+        },
     ]
     with pytest.raises(ValueError):
         _make_process(lammps_code, structure_al, potential_lj, commands)
 
 
-def test_mliap_requires_potentials_flag(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+def test_mliap_requires_potentials_flag(
+    aiida_profile, lammps_code, structure_al, potential_lj, base_commands
+):
     commands = [
         {"command": "units", "args": ["metal"]},
         {"command": "atom_style", "args": ["atomic"]},
@@ -108,10 +146,20 @@ def test_mliap_requires_potentials_flag(aiida_profile, lammps_code, structure_al
         _make_process(lammps_code, structure_al, potential_lj, commands)
 
 
-def test_restart_rewrites_command_list(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
-    restart = orm.SinglefileData(os.path.join(os.path.dirname(__file__), "fixtures", "ok", "traj.bin"))
+def test_restart_rewrites_command_list(
+    aiida_profile, lammps_code, structure_al, potential_lj, base_commands
+):
+    restart = orm.SinglefileData(
+        os.path.join(os.path.dirname(__file__), "fixtures", "ok", "traj.bin")
+    )
     restart.store()
-    process = _make_process(lammps_code, structure_al, potential_lj, base_commands, input_restartfile=restart)
+    process = _make_process(
+        lammps_code,
+        structure_al,
+        potential_lj,
+        base_commands,
+        input_restartfile=restart,
+    )
     folder, calcinfo = _prepare(process)
     input_in = _read(folder, "input.in")
     assert "read_restart lammps.restart" in input_in
@@ -121,12 +169,18 @@ def test_restart_rewrites_command_list(aiida_profile, lammps_code, structure_al,
     assert any(entry[2] == "lammps.restart" for entry in calcinfo.local_copy_list)
 
 
-def test_species_mismatch_rejected(aiida_profile, lammps_code, structure_al, base_commands):
+def test_species_mismatch_rejected(
+    aiida_profile, lammps_code, structure_al, base_commands
+):
     import io
+
     from aiida_lammps.data.potential import LammpsPotentialData
 
     bad_potential = LammpsPotentialData.from_file(
-        io.BytesIO(b"species: Fe\n"), pair_style="lj/cut", species=["Fe"], filename="fe.txt"
+        io.BytesIO(b"species: Fe\n"),
+        pair_style="lj/cut",
+        species=["Fe"],
+        filename="fe.txt",
     )
     with pytest.raises(ValueError, match="not in the potential"):
         _make_process(lammps_code, structure_al, bad_potential, base_commands)
@@ -136,32 +190,49 @@ def test_entry_point_evicted_raw():
     from aiida.plugins import CalculationFactory
 
     assert CalculationFactory("lammps.base")
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017 - entry point must not exist
         CalculationFactory("lammps.raw")
 
 
 @pytest.mark.lammps_call
-def test_end_to_end_run_with_real_lammps(aiida_profile, lammps_code, structure_al, potential_lj, base_commands):
+def test_end_to_end_run_with_real_lammps(
+    aiida_profile, lammps_code, structure_al, potential_lj, base_commands
+):
     """Full engine run against the real LAMMPS executable; produces a binary trajectory."""
     import os
-    import shutil
 
-    if shutil.which("lmp_serial") is None and not os.path.exists(lammps_code.filepath_executable):
+    if not os.path.exists(lammps_code.filepath_executable):
         pytest.skip("no LAMMPS executable available")
     from aiida.engine import run_get_node
 
     commands = [
         *[c for c in base_commands if c["command"] != "run"],
-        {"command": "dump", "args": ["d1", "all", "custom", "5", "traj.bin", "id", "type", "x", "y", "z"]},
+        {
+            "command": "dump",
+            "args": [
+                "d1",
+                "all",
+                "custom",
+                "5",
+                "traj.bin",
+                "id",
+                "type",
+                "x",
+                "y",
+                "z",
+            ],
+        },
         {"command": "run", "args": ["20"]},
     ]
-    result, node = run_get_node(
+    _result, node = run_get_node(
         LammpsBaseCalculation,
         code=lammps_code,
         structure=structure_al,
         potential=potential_lj,
         parameters=orm.Dict({"commands": commands}),
-        metadata={"options": {"resources": {"num_machines": 1}, "max_wallclock_seconds": 300}},
+        metadata={
+            "options": {"resources": {"num_machines": 1}, "max_wallclock_seconds": 300}
+        },
     )
     assert node.exit_status == 0, node.exit_message
     assert "results" in node.outputs

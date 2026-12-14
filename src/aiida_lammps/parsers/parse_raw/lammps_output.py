@@ -3,14 +3,13 @@
 # pylint: disable=fixme
 import ast
 import re
-from typing import Optional, Union
 
 import numpy as np
 
 
 def parse_outputfile(
-    filename: Optional[str] = None, file_contents: Optional[str] = None
-) -> Union[dict, dict]:
+    filename: str | None = None, file_contents: str | None = None
+) -> dict:
     """
     Parse the lammps output file file, this is the redirected screen output.
 

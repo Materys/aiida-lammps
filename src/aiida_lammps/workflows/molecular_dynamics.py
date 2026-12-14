@@ -39,7 +39,11 @@ class LammpsMDWorkChain(LammpsBaseWorkChain):
         commands = [c for c in parameters.get("commands", []) if isinstance(c, dict)]
         if not any(c.get("command") == "run" for c in commands):
             args = [str(self.inputs.run_steps.value)]
-            keywords = self.inputs.run_keywords.get_dict() if "run_keywords" in self.inputs else {}
+            keywords = (
+                self.inputs.run_keywords.get_dict()
+                if "run_keywords" in self.inputs
+                else {}
+            )
             for key, value in keywords.items():
                 args.append(key)
                 if value is not True:

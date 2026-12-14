@@ -7,9 +7,8 @@ import os
 import pathlib
 import shutil
 
-import pytest
-
 from aiida import orm
+import pytest
 
 from aiida_lammps.data.potential import LammpsPotentialData
 
@@ -59,7 +58,12 @@ def structure_al() -> orm.StructureData:
     """FCC aluminium (4 atoms) as a StructureData."""
     cell = [[4.05, 0.0, 0.0], [0.0, 4.05, 0.0], [0.0, 0.0, 4.05]]
     structure = orm.StructureData(cell=cell)
-    for position in ([0.0, 0.0, 0.0], [0.0, 2.025, 2.025], [2.025, 0.0, 2.025], [2.025, 2.025, 0.0]):
+    for position in (
+        [0.0, 0.0, 0.0],
+        [0.0, 2.025, 2.025],
+        [2.025, 0.0, 2.025],
+        [2.025, 2.025, 0.0],
+    ):
         structure.append_atom(position=position, symbols="Al")
     return structure
 

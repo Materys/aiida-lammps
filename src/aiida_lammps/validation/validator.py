@@ -16,10 +16,9 @@ with a message naming the offending command on any failure.
 
 from __future__ import annotations
 
-import importlib.resources as importlib_resources
 import json
-import re
 from pathlib import Path
+import re
 from typing import Any
 
 from aiida.common.exceptions import InputValidationError, ValidationError
@@ -109,8 +108,12 @@ def _normalize_commands(commands: Any) -> list[dict[str, Any]]:
                 f"commands[{i}] must be a dict with a 'command' key, got {entry!r}"
             )
         command = entry["command"]
-        if not isinstance(command, str) or not re.fullmatch(r"[a-z][a-z_0-9]*", command):
-            raise InputValidationError(f"commands[{i}]: invalid command name {command!r}")
+        if not isinstance(command, str) or not re.fullmatch(
+            r"[a-z][a-z_0-9]*", command
+        ):
+            raise InputValidationError(
+                f"commands[{i}]: invalid command name {command!r}"
+            )
         args = entry.get("args", [])
         if isinstance(args, str):
             args = args.split()
@@ -157,7 +160,9 @@ def validate_command_list(
                     f"({hit.reason}; evidence: {hit.evidence}). "
                     "Set the 'allow_unsafe_commands' input to True to permit it for this run."
                 )
-            denylist_overridden = True  # opted in: skip enum/style checks for this command
+            denylist_overridden = (
+                True  # opted in: skip enum/style checks for this command
+            )
 
         # arity
         min_args, max_args = schema_entry["min_args"], schema_entry["max_args"]
@@ -191,14 +196,21 @@ def validate_command_list(
                     )
 
         # MLIP pair styles need the separate potentials opt-in
-        if command == "pair_style" and args and args[0] in MLIP_PAIR_STYLES and not allow_unsafe_potentials:
+        if (
+            command == "pair_style"
+            and args
+            and args[0] in MLIP_PAIR_STYLES
+            and not allow_unsafe_potentials
+        ):
             raise InputValidationError(
                 f"{where}: pair_style {args[0]!r} loads machine-learning potential model files and requires "
                 "the 'allow_unsafe_potentials' input to be True (plus a passing scan verdict)."
             )
 
         # filename sanitization (CWE-78)
-        entry["args"] = sanitize_command_args(command, args, set(schema_entry.get("filename_args", [])))
+        entry["args"] = sanitize_command_args(
+            command, args, set(schema_entry.get("filename_args", []))
+        )
 
     return normalized
 
@@ -215,13 +227,16 @@ def validate_parameters(
     """
     settings = settings or {}
     if not isinstance(parameters, dict):
-        raise InputValidationError("'parameters' must be a Dict node holding 'commands'")
+        raise InputValidationError(
+            "'parameters' must be a Dict node holding 'commands'"
+        )
     if "commands" not in parameters:
         raise InputValidationError("'parameters' must contain a 'commands' list")
     schema_version = resolve_schema_version(parameters, settings)
     schema = load_schema(schema_version)
     commands = validate_command_list(
-        parameters["commands"], schema,
+        parameters["commands"],
+        schema,
         allow_unsafe_commands=allow_unsafe_commands,
         allow_unsafe_potentials=allow_unsafe_potentials,
     )

@@ -17,20 +17,20 @@ Generic ``lammps.out`` parser plus producer-driven outputs:
 
 from __future__ import annotations
 
-import os
+import contextlib
 import time
-from typing import Any, Union
+from typing import Any
 
-import numpy as np
 from aiida import orm
 from aiida.common import exceptions
 from aiida.parsers.parser import Parser
+import numpy as np
 
 from aiida_lammps.data.binary_trajectory import LammpsBinaryTrajectory
 from aiida_lammps.data.trajectory import LammpsTrajectory
 from aiida_lammps.parsers.parse_raw import parse_outputfile
 from aiida_lammps.parsers.utils import parse_lammps_data_file
-from aiida_lammps.validation.renderer import find_dump_commands, primary_dump
+from aiida_lammps.validation.renderer import primary_dump
 
 OUTPUT_FILENAME = "lammps.out"
 LOG_FILENAME = "log.lammps"
@@ -52,7 +52,9 @@ class LammpsBaseParser(Parser):
             return self.exit_codes.ERROR_OUTPUT_FILE_MISSING
 
         parsed_data = parse_outputfile(
-            file_contents=self.node.outputs.retrieved.base.repository.get_object_content(OUTPUT_FILENAME)
+            file_contents=self.node.outputs.retrieved.base.repository.get_object_content(
+                OUTPUT_FILENAME
+            )
         )
         if parsed_data is None:
             return self.exit_codes.ERROR_PARSING_OUTFILE
@@ -69,7 +71,9 @@ class LammpsBaseParser(Parser):
                 pass
             else:
                 global_data["total_wall_time_seconds"] = (
-                    parsed_time.tm_hour * 3600 + parsed_time.tm_min * 60 + parsed_time.tm_sec
+                    parsed_time.tm_hour * 3600
+                    + parsed_time.tm_min * 60
+                    + parsed_time.tm_sec
                 )
 
         for entry in global_data.get("warnings", []):
@@ -89,19 +93,27 @@ class LammpsBaseParser(Parser):
 
         # restart file
         restart_names = [
-            e["args"][0] for e in commands if e["command"] in ("write_restart", "restart") and e["args"]
+            e["args"][0]
+            for e in commands
+            if e["command"] in ("write_restart", "restart") and e["args"]
         ]
         for name in restart_names:
             if name in list_of_files:
-                with self.node.outputs.retrieved.base.repository.open(name, mode="rb") as handle:
+                with self.node.outputs.retrieved.base.repository.open(
+                    name, mode="rb"
+                ) as handle:
                     self.out("restartfile", orm.SinglefileData(handle, filename=name))
                 results["compute_variables"]["restartfile_name"] = name
                 break
 
         # write_data -> final structure
-        write_data_names = [e["args"][0] for e in commands if e["command"] == "write_data" and e["args"]]
+        write_data_names = [
+            e["args"][0] for e in commands if e["command"] == "write_data" and e["args"]
+        ]
         if write_data_names and write_data_names[-1] in list_of_files:
-            content = self.node.outputs.retrieved.base.repository.get_object_content(write_data_names[-1])
+            content = self.node.outputs.retrieved.base.repository.get_object_content(
+                write_data_names[-1]
+            )
             structure = parse_lammps_data_file(content, self.node.inputs.structure)
             self.out("structure", structure)
 
@@ -142,7 +154,9 @@ class LammpsBaseParser(Parser):
             return self.node.inputs.parameters.get_dict().get("commands", [])
         return []
 
-    def _parse_trajectory(self, commands: list[dict[str, Any]], list_of_files: list[str]) -> None:
+    def _parse_trajectory(
+        self, commands: list[dict[str, Any]], list_of_files: list[str]
+    ) -> None:
         """Attach the primary trajectory (last dump, preferring .bin)."""
         primary = primary_dump(commands)
         if primary is None or len(primary["args"]) < 5:
@@ -152,20 +166,24 @@ class LammpsBaseParser(Parser):
             return
         field_names = primary["args"][5:]
         if filename.endswith(".bin"):
-            with self.node.outputs.retrieved.base.repository.open(filename, mode="rb") as handle:
-                trajectory = LammpsBinaryTrajectory(handle, filename=filename, field_names=field_names)
+            with self.node.outputs.retrieved.base.repository.open(
+                filename, mode="rb"
+            ) as handle:
+                trajectory = LammpsBinaryTrajectory(
+                    handle, filename=filename, field_names=field_names
+                )
         else:
             with self.node.outputs.retrieved.base.repository.open(filename) as handle:
                 trajectory = LammpsTrajectory(handle, aliases={})
         self.out("trajectory", trajectory)
         # legacy convenience: last-step structure for text trajectories
         if isinstance(trajectory, LammpsTrajectory):
-            try:
+            with contextlib.suppress(Exception):
                 self.out("structure", trajectory.get_step_structure(-1))
-            except Exception:  # pylint: disable=broad-except
-                pass
 
-    def _check_convergence(self, minimize_cmd: dict[str, Any], global_data: dict[str, Any]):
+    def _check_convergence(
+        self, minimize_cmd: dict[str, Any], global_data: dict[str, Any]
+    ):
         """Return an exit code if minimization did not converge, else None."""
         args = minimize_cmd["args"]
         _input_etol = float(args[0]) if len(args) > 0 else None
@@ -174,8 +192,18 @@ class LammpsBaseParser(Parser):
         _etol = minimization.get("energy_relative_difference")
         _ftol = minimization.get("force_two_norm")
         _stop = (minimization.get("stop_criterion") or "").lower()
-        if _stop == "force tolerance" and _ftol is not None and _input_ftol is not None and _ftol > _input_ftol:
+        if (
+            _stop == "force tolerance"
+            and _ftol is not None
+            and _input_ftol is not None
+            and _ftol > _input_ftol
+        ):
             return self.exit_codes.ERROR_FORCE_NOT_CONVERGED
-        if _stop == "energy tolerance" and _etol is not None and _input_etol is not None and _etol > _input_etol:
+        if (
+            _stop == "energy tolerance"
+            and _etol is not None
+            and _input_etol is not None
+            and _etol > _input_etol
+        ):
             return self.exit_codes.ERROR_ENERGY_NOT_CONVERGED
         return None

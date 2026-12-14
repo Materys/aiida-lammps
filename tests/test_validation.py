@@ -1,7 +1,7 @@
 """Tests for the v2 validation pipeline: schema, denylist, sanitization, renderer."""
 
-import pytest
 from aiida.common.exceptions import InputValidationError, ValidationError
+import pytest
 
 from aiida_lammps.validation import (
     available_schema_versions,
@@ -69,7 +69,7 @@ def test_unknown_pair_style_rejected():
 
 def test_schema_version_precedence_and_unknown():
     params = {"schema_version": "13Nov2026", "commands": [_cmd("units", "metal")]}
-    version, commands = validate_parameters(params, settings={})
+    version, _commands = validate_parameters(params, settings={})
     assert version == "lammps-13Nov2026"
     # settings takes precedence
     version2, _ = validate_parameters(
@@ -77,7 +77,10 @@ def test_schema_version_precedence_and_unknown():
     )
     assert version2 == version
     with pytest.raises(InputValidationError, match="Unknown schema_version"):
-        validate_parameters({"commands": [_cmd("units", "metal")]}, settings={"schema_version": "lammps-1900"})
+        validate_parameters(
+            {"commands": [_cmd("units", "metal")]},
+            settings={"schema_version": "lammps-1900"},
+        )
 
 
 def test_commands_must_be_list_of_dicts():
@@ -138,14 +141,14 @@ def test_find_denylist_hit_none_for_safe():
 
 CWE78_PAYLOADS = [
     'x";id > pwned.txt;".gz',
-    'x$(id > pwned.txt).gz',
-    'x`id > pwned.txt`.gz',
-    'x|id.gz',
-    'x;id.gz',
-    'x&id.gz',
-    'x$(id).gz',
-    '../etc/passwd',
-    'x%00.gz',
+    "x$(id > pwned.txt).gz",
+    "x`id > pwned.txt`.gz",
+    "x|id.gz",
+    "x;id.gz",
+    "x&id.gz",
+    "x$(id).gz",
+    "../etc/passwd",
+    "x%00.gz",
 ]
 
 
@@ -156,7 +159,8 @@ def test_cwe78_payloads_rejected_in_filename_args(payload):
     # as a dump filename arg it must be rejected pre-render
     with pytest.raises(ValidationError):
         validate_command_list(
-            [_cmd("dump", "d1", "all", "custom", "100", payload, "id", "x", "y", "z")], SCHEMA
+            [_cmd("dump", "d1", "all", "custom", "100", payload, "id", "x", "y", "z")],
+            SCHEMA,
         )
 
 
@@ -173,11 +177,17 @@ def test_filename_looks_like_heuristic():
 
 
 def test_cmdline_filter():
-    assert filter_cmdline_params(["-in", "evil.in", "-mdi", "x", "-pk", "y", "-log", "none"]) == [
+    assert filter_cmdline_params(
+        ["-in", "evil.in", "-mdi", "x", "-pk", "y", "-log", "none"]
+    ) == [
         "-log",
         "none",
     ]
-    assert filter_cmdline_params(["-in=evil.in", "-var", "t", "300"]) == ["-var", "t", "300"]
+    assert filter_cmdline_params(["-in=evil.in", "-var", "t", "300"]) == [
+        "-var",
+        "t",
+        "300",
+    ]
 
 
 # ---------------------------------------------------------------- renderer
@@ -252,9 +262,20 @@ def test_output_filenames_and_primary_dump():
         _cmd("log", "mylog.txt"),
     ]
     files = output_filenames(commands)
-    assert files == ["first.bin", "second.txt", "final.dat", "lammps.restart", "mylog.txt"]
+    assert files == [
+        "first.bin",
+        "second.txt",
+        "final.dat",
+        "lammps.restart",
+        "mylog.txt",
+    ]
     primary = primary_dump(commands)
     assert primary["args"][4] == "first.bin"  # last .bin preferred
     # without .bin, the last dump wins
-    primary2 = primary_dump([_cmd("dump", "d1", "all", "atom", "10", "a.txt"), _cmd("dump", "d2", "all", "atom", "10", "b.txt")])
+    primary2 = primary_dump(
+        [
+            _cmd("dump", "d1", "all", "atom", "10", "a.txt"),
+            _cmd("dump", "d2", "all", "atom", "10", "b.txt"),
+        ]
+    )
     assert primary2["args"][4] == "b.txt"

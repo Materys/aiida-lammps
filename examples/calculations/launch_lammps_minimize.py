@@ -17,7 +17,9 @@ def generate_structure() -> orm.StructureData:
     ]
     structure = orm.StructureData(cell=cell)
     structure.append_atom(position=(0.0, 0.0, 0.0), symbols="Fe", name="Fe1")
-    structure.append_atom(position=(1.424058, 1.424058, 1.424058), symbols="Fe", name="Fe2")
+    structure.append_atom(
+        position=(1.424058, 1.424058, 1.424058), symbols="Fe", name="Fe2"
+    )
     return structure
 
 
@@ -25,7 +27,9 @@ def main(code: orm.Code) -> orm.WorkChainNode:
     structure = generate_structure()
     potential = LammpsPotentialData.from_file(
         io.BytesIO(b"# lj potential for Fe\nspecies: Fe\n"),
-        pair_style="lj/cut", species=["Fe"], filename="lj_fe.txt",
+        pair_style="lj/cut",
+        species=["Fe"],
+        filename="lj_fe.txt",
     )
     base_commands = [
         {"command": "units", "args": ["lj"]},
@@ -34,7 +38,10 @@ def main(code: orm.Code) -> orm.WorkChainNode:
         {"command": "mass", "args": ["1", "1.0"]},
         {"command": "pair_style", "args": ["lj/cut", "2.5"]},
         {"command": "pair_coeff", "args": ["*", "*", "1.0", "1.0", "2.5"]},
-        {"command": "displace_atoms", "args": ["all", "random", "0.05", "0.05", "0.05", "12345"]},
+        {
+            "command": "displace_atoms",
+            "args": ["all", "random", "0.05", "0.05", "0.05", "12345"],
+        },
         # the workchain appends `minimize ...` and `write_restart lammps.restart`
     ]
     workflow = WorkflowFactory("lammps.relax")

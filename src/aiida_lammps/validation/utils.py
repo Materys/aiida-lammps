@@ -1,14 +1,12 @@
-#!/usr/bin/env python
 """Utility functions for validating JSON objects against schemas."""
 
 import json
 import os
-from typing import Union
 
 import jsonschema
 
 
-def validate_against_schema(data: dict, filename: Union[str, os.PathLike]):
+def validate_against_schema(data: dict, filename: str | os.PathLike):
     """Validate json-type data against a schema.
 
     :param data: dictionary with the parameters to be validated

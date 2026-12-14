@@ -19,7 +19,7 @@ from __future__ import annotations
 import io
 import os
 from pathlib import Path
-from typing import Any, BinaryIO, Union
+from typing import Any, BinaryIO
 
 from aiida import orm
 from aiida.common.exceptions import ValidationError
@@ -43,12 +43,12 @@ class LammpsPotentialData(orm.SinglefileData):
     @classmethod
     def from_file(
         cls,
-        source: Union[str, Path, BinaryIO],
+        source: str | Path | BinaryIO,
         pair_style: str | None = None,
         species: list[str] | None = None,
         filename: str | None = None,
         scan: bool = True,
-    ) -> "LammpsPotentialData":
+    ) -> LammpsPotentialData:
         """Create a potential node from a file, running the potcheck scan.
 
         :param source: path or binary stream of the potential file
@@ -69,7 +69,10 @@ class LammpsPotentialData(orm.SinglefileData):
         else:
             data = source.read()
             report = potcheck.scan_bytes(data)
-            node = cls(io.BytesIO(data), filename=filename or getattr(source, "name", "potential.dat"))
+            node = cls(
+                io.BytesIO(data),
+                filename=filename or getattr(source, "name", "potential.dat"),
+            )
 
         if scan and report.get("verdict") != "allow":
             raise ValidationError(
@@ -172,7 +175,7 @@ def rescan_and_gate(
     :raises ValidationError: on deny verdict or missing MLIP opt-in
     """
     data = potential.read_bytes()
-    with _temp_bytes(data) as path:
+    with TempBytesWriter(data) as path:
         return potcheck.scan_and_gate(
             path,
             allow_unsafe_potentials=allow_unsafe_potentials,
@@ -180,7 +183,7 @@ def rescan_and_gate(
         )
 
 
-class _temp_bytes:
+class TempBytesWriter:
     """Write bytes to a temp file and yield its path."""
 
     def __init__(self, data: bytes):

@@ -10,14 +10,18 @@ is sanitized against the CWE-78 popen injection. ``lammps.raw`` is evicted.
 
 from __future__ import annotations
 
-from typing import Any, ClassVar, Union
+from typing import Any, ClassVar
 
 from aiida import orm
 from aiida.common import datastructures
-from aiida.common.exceptions import InputValidationError
+from aiida.common.exceptions import InputValidationError, ValidationError
 from aiida.engine import CalcJob
 
-from aiida_lammps.data.potential import LammpsPotentialData, check_species, rescan_and_gate
+from aiida_lammps.data.potential import (
+    LammpsPotentialData,
+    check_species,
+    rescan_and_gate,
+)
 from aiida_lammps.parsers.utils import generate_lammps_structure
 from aiida_lammps.validation.renderer import (
     DEFAULT_STRUCTURE_FILENAME,
@@ -28,7 +32,11 @@ from aiida_lammps.validation.renderer import (
     rewrite_for_restart,
 )
 from aiida_lammps.validation.sanitize import filter_cmdline_params
-from aiida_lammps.validation.validator import resolve_schema_version, validate_command_list, load_schema
+from aiida_lammps.validation.validator import (
+    load_schema,
+    resolve_schema_version,
+    validate_command_list,
+)
 
 # Fixed filenames (v1 metadata.options.*_filename inputs are dropped in v2).
 INPUT_FILENAME = "input.in"
@@ -142,56 +150,67 @@ class LammpsBaseCalculation(CalcJob):
             help="Final structure, if a write_data command is present",
         )
         spec.exit_code(
-            301, "ERROR_NO_RETRIEVED_FOLDER",
+            301,
+            "ERROR_NO_RETRIEVED_FOLDER",
             message="the retrieved folder data node could not be accessed.",
             invalidates_cache=True,
         )
         spec.exit_code(
-            302, "ERROR_STDOUT_FILE_MISSING",
+            302,
+            "ERROR_STDOUT_FILE_MISSING",
             message="the stdout output file was not found",
         )
         spec.exit_code(
-            303, "ERROR_STDERR_FILE_MISSING",
+            303,
+            "ERROR_STDERR_FILE_MISSING",
             message="the stderr output file was not found",
         )
         spec.exit_code(
-            304, "ERROR_OUTPUT_FILE_MISSING",
+            304,
+            "ERROR_OUTPUT_FILE_MISSING",
             message="the output file is missing, it is possible that LAMMPS never ran",
         )
         spec.exit_code(
-            305, "ERROR_LOG_FILE_MISSING",
+            305,
+            "ERROR_LOG_FILE_MISSING",
             message="the file with the lammps log was not found",
             invalidates_cache=True,
         )
         spec.exit_code(
-            308, "ERROR_RESTART_FILE_MISSING",
+            308,
+            "ERROR_RESTART_FILE_MISSING",
             message="the file with the restart information was not found",
         )
         spec.exit_code(
-            309, "ERROR_PARSER_DETECTED_LAMMPS_RUN_ERROR",
+            309,
+            "ERROR_PARSER_DETECTED_LAMMPS_RUN_ERROR",
             message="The parser detected the lammps error :{error}",
         )
         spec.exit_code(
-            400, "ERROR_OUT_OF_WALLTIME",
+            400,
+            "ERROR_OUT_OF_WALLTIME",
             message="The calculation stopped prematurely because it ran out of walltime.",
         )
         spec.exit_code(
-            401, "ERROR_ENERGY_NOT_CONVERGED",
+            401,
+            "ERROR_ENERGY_NOT_CONVERGED",
             message="The energy tolerance was not reached at minimization.",
         )
         spec.exit_code(
-            402, "ERROR_FORCE_NOT_CONVERGED",
+            402,
+            "ERROR_FORCE_NOT_CONVERGED",
             message="The force tolerance was not reached at minimization.",
         )
         spec.exit_code(
-            1001, "ERROR_PARSING_OUTFILE",
+            1001,
+            "ERROR_PARSING_OUTFILE",
             message="error parsing the output file has failed.",
         )
 
     # ------------------------------------------------------------------ validators
 
     @classmethod
-    def _validate_settings(cls, value, ctx) -> Union[str, None]:
+    def _validate_settings(cls, value, ctx) -> str | None:
         if not value:
             return None
         settings = value.get_dict()
@@ -199,34 +218,44 @@ class LammpsBaseCalculation(CalcJob):
             lst = settings.get(key, [])
             if not isinstance(lst, list) or any(not isinstance(e, str) for e in lst):
                 return f"Invalid value for `{key}`, should be a list of strings but got: {lst}"
-        if "schema_version" in settings and not isinstance(settings["schema_version"], str):
+        if "schema_version" in settings and not isinstance(
+            settings["schema_version"], str
+        ):
             return f"Invalid 'schema_version', should be a string but got: {settings['schema_version']}"
         if "dump_every" in settings and not isinstance(settings["dump_every"], int):
             return f"Invalid 'dump_every', should be an int but got: {settings['dump_every']}"
         return None
 
     @classmethod
-    def _validate_parameters(cls, value, ctx) -> Union[str, None]:
+    def _validate_parameters(cls, value, ctx) -> str | None:
         """Structural validation of the parameters Dict (full pipeline runs at
         namespace-validation and again in prepare_for_submission)."""
         parameters = value.get_dict()
         if "commands" not in parameters:
-            return "'parameters' must contain a 'commands' list of {command, args} objects"
+            return (
+                "'parameters' must contain a 'commands' list of {command, args} objects"
+            )
         if not isinstance(parameters["commands"], list):
             return "'commands' must be a list"
-        if "schema_version" in parameters and not isinstance(parameters["schema_version"], str):
+        if "schema_version" in parameters and not isinstance(
+            parameters["schema_version"], str
+        ):
             return f"Invalid 'schema_version', should be a string but got: {parameters['schema_version']}"
         return None
 
     @classmethod
-    def _validate_inputs(cls, value, ctx) -> Union[str, None]:
+    def _validate_inputs(cls, value, ctx) -> str | None:
         """Namespace-level validation: schema + denylist + sanitization + species."""
         if "parameters" not in value:
             return None
         parameters = value["parameters"].get_dict()
         settings = value["settings"].get_dict() if "settings" in value else {}
-        allow_unsafe_commands = bool(value.get("allow_unsafe_commands", orm.Bool(False)).value)
-        allow_unsafe_potentials = bool(value.get("allow_unsafe_potentials", orm.Bool(False)).value)
+        allow_unsafe_commands = bool(
+            value.get("allow_unsafe_commands", orm.Bool(False)).value
+        )
+        allow_unsafe_potentials = bool(
+            value.get("allow_unsafe_potentials", orm.Bool(False)).value
+        )
         schema_version = resolve_schema_version(parameters, settings)
         schema = load_schema(schema_version)
         try:
@@ -241,7 +270,7 @@ class LammpsBaseCalculation(CalcJob):
         if "potential" in value and "structure" in value:
             try:
                 check_species(value["potential"], value["structure"])
-            except Exception as exc:  # ValidationError
+            except ValidationError as exc:
                 return str(exc)
         return None
 
@@ -272,11 +301,13 @@ class LammpsBaseCalculation(CalcJob):
     def prepare_for_submission(self, folder):
         """Validate everything, re-scan the potential, and write the input files."""
         settings = self.inputs.settings.get_dict() if "settings" in self.inputs else {}
-        schema_version, commands = self._get_commands()
+        _schema_version, commands = self._get_commands()
 
         # Calc-time re-scan of the potential (stored scan_verdict is never trusted)
         allow_unsafe_potentials = bool(self.inputs.allow_unsafe_potentials.value)
-        rescan_and_gate(self.inputs.potential, allow_unsafe_potentials=allow_unsafe_potentials)
+        rescan_and_gate(
+            self.inputs.potential, allow_unsafe_potentials=allow_unsafe_potentials
+        )
         check_species(self.inputs.potential, self.inputs.structure)
 
         # restart handling: auto-rewrite the command list
@@ -287,13 +318,21 @@ class LammpsBaseCalculation(CalcJob):
         if "input_restartfile" in self.inputs:
             restart_filename = RESTART_FILENAME
             local_copy_list.append(
-                (self.inputs.input_restartfile.uuid, self.inputs.input_restartfile.filename, RESTART_FILENAME)
+                (
+                    self.inputs.input_restartfile.uuid,
+                    self.inputs.input_restartfile.filename,
+                    RESTART_FILENAME,
+                )
             )
         if "parent_folder" in self.inputs:
             symlink = settings.get("parent_folder_symlink", self._default_symlink_usage)
             prev = settings.get("previous_restartfile", RESTART_FILENAME)
             remote_path = f"{self.inputs.parent_folder.get_remote_path()}/{prev}"
-            entry = (self.inputs.parent_folder.computer.uuid, remote_path, PARENT_RESTART_FILENAME)
+            entry = (
+                self.inputs.parent_folder.computer.uuid,
+                remote_path,
+                PARENT_RESTART_FILENAME,
+            )
             (remote_symlink_list if symlink else remote_copy_list).append(entry)
             restart_filename = PARENT_RESTART_FILENAME
         if restart_filename is not None:
@@ -321,7 +360,9 @@ class LammpsBaseCalculation(CalcJob):
 
         # command line: -in is always set by the plugin; user extras are filtered
         cmdline_params = ["-in", INPUT_FILENAME]
-        cmdline_params += filter_cmdline_params(settings.get("additional_cmdline_params", []))
+        cmdline_params += filter_cmdline_params(
+            settings.get("additional_cmdline_params", [])
+        )
 
         codeinfo = datastructures.CodeInfo()
         codeinfo.cmdline_params = cmdline_params

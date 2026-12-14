@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 
-from aiida.common.exceptions import InputValidationError, ValidationError
+from aiida.common.exceptions import InputValidationError
 
 # Characters that must never appear in a filename passed to LAMMPS.
 FORBIDDEN_FILENAME_CHARS = frozenset('" $ ` ; & | < > ^ %')
@@ -56,7 +56,9 @@ def sanitize_filename(name: str, context: str = "") -> str:
     if name.startswith("|"):
         raise InputValidationError(f"Filename {name!r}{label} must not start with '|'")
     if ".." in name.split("/") or ".." in name.split("\\"):
-        raise InputValidationError(f"Filename {name!r}{label} must not contain '..' path segments")
+        raise InputValidationError(
+            f"Filename {name!r}{label} must not contain '..' path segments"
+        )
     return name
 
 
@@ -65,7 +67,9 @@ def looks_like_filename(arg: str) -> bool:
     return bool(_FILENAME_LOOK_RE.search(arg))
 
 
-def sanitize_command_args(command: str, args: list[str], filename_positions: set[int]) -> list[str]:
+def sanitize_command_args(
+    command: str, args: list[str], filename_positions: set[int]
+) -> list[str]:
     """Sanitize all filename-like args of one command.
 
     :param command: LAMMPS command name
@@ -93,7 +97,10 @@ def filter_cmdline_params(params: list[str]) -> list[str]:
             skip_next_value = False
             continue
         skip_next_value = False
-        if any(token == flag or token.startswith(flag + "=") for flag in FILTERED_CMDLINE_PARAMS):
+        if any(
+            token == flag or token.startswith(flag + "=")
+            for flag in FILTERED_CMDLINE_PARAMS
+        ):
             if "=" not in token:
                 skip_next_value = True
             continue
