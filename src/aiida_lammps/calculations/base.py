@@ -1,50 +1,58 @@
-"""
-A basic plugin for performing calculations in ``LAMMPS`` using aiida.
+"""v2 ``lammps.base`` calculation: schema-driven, single-run, command-list input.
 
-The plugin will take the input parameters validate them against a schema
-and then use them to generate the ``LAMMPS`` input file. The input file
-is generated depending on the parameters provided, the type of potential,
-the input structure and whether or not a restart file is provided.
+The user provides an ordered command list (``parameters.commands``) validated
+against a versioned bundled schema (``settings.schema_version`` takes
+precedence over ``parameters.schema_version``). Dangerous commands are
+denylisted (opt-out: ``allow_unsafe_commands``), MLIP potentials are gated
+(opt-in: ``allow_unsafe_potentials`` + passing scan), and every filename arg
+is sanitized against the CWE-78 popen injection. ``lammps.raw`` is evicted.
 """
 
-import os
-from typing import ClassVar, Union
+from __future__ import annotations
+
+from typing import Any, ClassVar, Union
 
 from aiida import orm
 from aiida.common import datastructures
+from aiida.common.exceptions import InputValidationError
 from aiida.engine import CalcJob
 
-from aiida_lammps.data.potential import LammpsPotentialData
-from aiida_lammps.data.trajectory import LammpsTrajectory
-from aiida_lammps.parsers.inputfile import generate_input_file
+from aiida_lammps.data.potential import LammpsPotentialData, check_species, rescan_and_gate
 from aiida_lammps.parsers.utils import generate_lammps_structure
-from aiida_lammps.validation.utils import validate_against_schema
+from aiida_lammps.validation.renderer import (
+    DEFAULT_STRUCTURE_FILENAME,
+    ensure_default_dump,
+    ensure_read_data,
+    output_filenames,
+    render_input_in,
+    rewrite_for_restart,
+)
+from aiida_lammps.validation.sanitize import filter_cmdline_params
+from aiida_lammps.validation.validator import resolve_schema_version, validate_command_list, load_schema
+
+# Fixed filenames (v1 metadata.options.*_filename inputs are dropped in v2).
+INPUT_FILENAME = "input.in"
+STRUCTURE_FILENAME = DEFAULT_STRUCTURE_FILENAME
+POTENTIAL_FILENAME = "potential.dat"
+OUTPUT_FILENAME = "lammps.out"
+LOG_FILENAME = "log.lammps"
+RESTART_FILENAME = "lammps.restart"
+PARENT_RESTART_FILENAME = "input_lammps.restart"
 
 
 class LammpsBaseCalculation(CalcJob):
-    """
-    A basic plugin for performing calculations in ``LAMMPS`` using aiida.
-
-    The plugin will take the input parameters validate them against a schema
-    and then use them to generate the ``LAMMPS`` input file. The input file
-    is generated depending on the parameters provided, the type of potential,
-    the input structure and whether or not a restart file is provided.
-    """
+    """v2 base LAMMPS calculation driven by an ordered, validated command list."""
 
     _DEFAULT_VARIABLES: ClassVar[dict[str, str]] = {
-        "input_filename": "input.in",
-        "structure_filename": "structure.dat",
-        "output_filename": "lammps.out",
-        "logfile_filename": "log.lammps",
-        "variables_filename": "aiida_lammps.yaml",
-        "trajectory_filename": "aiida_lammps.trajectory.dump",
-        "restart_filename": "lammps.restart",
+        "input_filename": INPUT_FILENAME,
+        "structure_filename": STRUCTURE_FILENAME,
+        "potential_filename": POTENTIAL_FILENAME,
+        "output_filename": OUTPUT_FILENAME,
+        "logfile_filename": LOG_FILENAME,
+        "restart_filename": RESTART_FILENAME,
         "parser_name": "lammps.base",
     }
 
-    _POTENTIAL_FILENAME = "potential.dat"
-
-    # In restarts, will not copy but use symlinks
     _default_symlink_usage = True
 
     @classmethod
@@ -53,464 +61,280 @@ class LammpsBaseCalculation(CalcJob):
         spec.input(
             "structure",
             valid_type=orm.StructureData,
-            help="Structure used in the ``LAMMPS`` calculation",
+            help="Structure used in the LAMMPS calculation",
         )
         spec.input(
             "potential",
             valid_type=LammpsPotentialData,
-            help="Potential used in the ``LAMMPS`` calculation",
+            help="Potential used in the LAMMPS calculation",
         )
         spec.input(
             "parameters",
             valid_type=orm.Dict,
             validator=cls._validate_parameters,
-            help="Parameters that control the input script generated for the ``LAMMPS`` calculation",
+            help="Dict holding 'schema_version' (optional) and the ordered 'commands' list",
         )
         spec.input(
             "settings",
             valid_type=orm.Dict,
             required=False,
             validator=cls._validate_settings,
-            help="Additional settings that control the ``LAMMPS`` calculation",
+            help="Additional settings: 'schema_version' (takes precedence), "
+            "'additional_cmdline_params', 'additional_retrieve_list', 'dump_every'",
+        )
+        spec.input(
+            "allow_unsafe_commands",
+            valid_type=orm.Bool,
+            default=lambda: orm.Bool(False),
+            help="Permit denylisted LAMMPS commands for this run (default False)",
+        )
+        spec.input(
+            "allow_unsafe_potentials",
+            valid_type=orm.Bool,
+            default=lambda: orm.Bool(False),
+            help="Permit MLIP model files / pair_style mliap for this run, "
+            "only together with a passing scan verdict (default False)",
         )
         spec.input(
             "input_restartfile",
             valid_type=orm.SinglefileData,
             required=False,
-            help="Input restartfile to continue from a previous ``LAMMPS`` calculation",
+            help="Input restartfile to continue from (auto-rewrites the command list)",
         )
         spec.input(
             "parent_folder",
             valid_type=orm.RemoteData,
             required=False,
-            help="An optional working directory of a previously completed calculation to restart from.",
-        )
-        spec.input(
-            "metadata.options.input_filename",
-            valid_type=str,
-            default=cls._DEFAULT_VARIABLES["input_filename"],
-        )
-        spec.input(
-            "metadata.options.structure_filename",
-            valid_type=str,
-            default=cls._DEFAULT_VARIABLES["structure_filename"],
-        )
-        spec.input(
-            "metadata.options.output_filename",
-            valid_type=str,
-            default=cls._DEFAULT_VARIABLES["output_filename"],
-        )
-        spec.input(
-            "metadata.options.variables_filename",
-            valid_type=str,
-            default=cls._DEFAULT_VARIABLES["variables_filename"],
-        )
-        spec.input(
-            "metadata.options.trajectory_filename",
-            valid_type=str,
-            default=cls._DEFAULT_VARIABLES["trajectory_filename"],
-        )
-        spec.input(
-            "metadata.options.restart_filename",
-            valid_type=str,
-            default=cls._DEFAULT_VARIABLES["restart_filename"],
-        )
-        spec.input(
-            "metadata.options.parser_name",
-            valid_type=str,
-            default=cls._DEFAULT_VARIABLES["parser_name"],
+            help="Working directory of a previous calculation to restart from",
         )
         spec.inputs.validator = cls._validate_inputs
+        # default to the bundled v2 parser (v1 set this via metadata.options)
+        spec.inputs["metadata"]["options"]["parser_name"].default = "lammps.base"
 
         spec.output(
             "results",
             valid_type=orm.Dict,
             required=True,
-            help="The data extracted from the lammps output file",
+            help="Data extracted from the LAMMPS output file",
         )
         spec.output(
-            "trajectories",
-            valid_type=LammpsTrajectory,
-            required=True,
-            help="The data extracted from the lammps trajectory file",
+            "trajectory",
+            valid_type=orm.Data,
+            required=False,
+            help="Primary trajectory (binary by default; legacy zip for explicit text dumps)",
         )
         spec.output(
             "time_dependent_computes",
             valid_type=orm.ArrayData,
-            required=True,
-            help="The data with the time dependent computes parsed from the lammps.out",
+            required=False,
+            help="Time-dependent compute arrays parsed from lammps.out",
         )
         spec.output(
             "restartfile",
             valid_type=orm.SinglefileData,
             required=False,
-            help="The restartfile of a ``LAMMPS`` calculation",
+            help="Restartfile produced by the run, if any",
         )
         spec.output(
             "structure",
             valid_type=orm.StructureData,
             required=False,
-            help="The output structure.",
+            help="Final structure, if a write_data command is present",
         )
         spec.exit_code(
-            301,
-            "ERROR_NO_RETRIEVED_FOLDER",
+            301, "ERROR_NO_RETRIEVED_FOLDER",
             message="the retrieved folder data node could not be accessed.",
             invalidates_cache=True,
         )
         spec.exit_code(
-            302,
-            "ERROR_STDOUT_FILE_MISSING",
+            302, "ERROR_STDOUT_FILE_MISSING",
             message="the stdout output file was not found",
         )
         spec.exit_code(
-            303,
-            "ERROR_STDERR_FILE_MISSING",
+            303, "ERROR_STDERR_FILE_MISSING",
             message="the stderr output file was not found",
         )
         spec.exit_code(
-            304,
-            "ERROR_OUTPUT_FILE_MISSING",
+            304, "ERROR_OUTPUT_FILE_MISSING",
             message="the output file is missing, it is possible that LAMMPS never ran",
         )
         spec.exit_code(
-            305,
-            "ERROR_LOG_FILE_MISSING",
+            305, "ERROR_LOG_FILE_MISSING",
             message="the file with the lammps log was not found",
             invalidates_cache=True,
         )
         spec.exit_code(
-            306,
-            "ERROR_FINAL_VARIABLE_FILE_MISSING",
-            message="the file with the final variables was not found",
-            invalidates_cache=True,
-        )
-        spec.exit_code(
-            307,
-            "ERROR_TRAJECTORY_FILE_MISSING",
-            message="the file with the trajectories was not found",
-            invalidates_cache=True,
-        )
-        spec.exit_code(
-            308,
-            "ERROR_RESTART_FILE_MISSING",
+            308, "ERROR_RESTART_FILE_MISSING",
             message="the file with the restart information was not found",
         )
         spec.exit_code(
-            309,
-            "ERROR_PARSER_DETECTED_LAMMPS_RUN_ERROR",
+            309, "ERROR_PARSER_DETECTED_LAMMPS_RUN_ERROR",
             message="The parser detected the lammps error :{error}",
         )
         spec.exit_code(
-            400,
-            "ERROR_OUT_OF_WALLTIME",
+            400, "ERROR_OUT_OF_WALLTIME",
             message="The calculation stopped prematurely because it ran out of walltime.",
         )
         spec.exit_code(
-            401,
-            "ERROR_ENERGY_NOT_CONVERGED",
+            401, "ERROR_ENERGY_NOT_CONVERGED",
             message="The energy tolerance was not reached at minimization.",
         )
         spec.exit_code(
-            402,
-            "ERROR_FORCE_NOT_CONVERGED",
+            402, "ERROR_FORCE_NOT_CONVERGED",
             message="The force tolerance was not reached at minimization.",
         )
         spec.exit_code(
-            1001,
-            "ERROR_PARSING_OUTFILE",
+            1001, "ERROR_PARSING_OUTFILE",
             message="error parsing the output file has failed.",
         )
-        spec.exit_code(
-            1002,
-            "ERROR_PARSING_FINAL_VARIABLES",
-            message="error parsing the final variable file has failed.",
-        )
 
-    @classmethod
-    def _validate_inputs(cls, value, ctx) -> Union[str, None]:
-        # pylint: disable=unused-argument, inconsistent-return-statements
-        """Validate the top-level inputs namespace."""
-        if "parameters" in value:
-            _restart = any(
-                value["parameters"].get_dict().get("restart", {}).get(key, False)
-                for key in ["print_final", "print_intermediate"]
-            )
-            if "settings" in value:
-                _store_restart = (
-                    value["settings"].get_dict().get("store_restart", False)
-                )
-            else:
-                _store_restart = False
-
-            if _store_restart and not _restart:
-                return (
-                    "To store the restartfile one needs to indicate "
-                    "that either the final or intermediate restartfiles must be printed"
-                )
+    # ------------------------------------------------------------------ validators
 
     @classmethod
     def _validate_settings(cls, value, ctx) -> Union[str, None]:
-        # pylint: disable=unused-argument, inconsistent-return-statements
-        """Validate the ``settings`` input."""
         if not value:
-            return
-
+            return None
         settings = value.get_dict()
-        additional_cmdline_params = settings.get("additional_cmdline_params", [])
-
-        additional_retrieve_list = settings.get("additional_retrieve_list", [])
-
-        if not isinstance(additional_cmdline_params, list) or any(
-            not isinstance(e, str) for e in additional_cmdline_params
-        ):
-            return (
-                "Invalid value for `additional_cmdline_params`, should be "
-                f"list of strings but got: {additional_cmdline_params}"
-            )
-        if not isinstance(additional_retrieve_list, list) or any(
-            not isinstance(e, (str, tuple)) for e in additional_retrieve_list
-        ):
-            return (
-                "Invalid value for `additional_retrieve_list`, should be "
-                f"list of strings or of tuples but got: {additional_retrieve_list}"
-            )
+        for key in ("additional_cmdline_params", "additional_retrieve_list"):
+            lst = settings.get(key, [])
+            if not isinstance(lst, list) or any(not isinstance(e, str) for e in lst):
+                return f"Invalid value for `{key}`, should be a list of strings but got: {lst}"
+        if "schema_version" in settings and not isinstance(settings["schema_version"], str):
+            return f"Invalid 'schema_version', should be a string but got: {settings['schema_version']}"
+        if "dump_every" in settings and not isinstance(settings["dump_every"], int):
+            return f"Invalid 'dump_every', should be an int but got: {settings['dump_every']}"
+        return None
 
     @classmethod
     def _validate_parameters(cls, value, ctx) -> Union[str, None]:
-        # pylint: disable=unused-argument,inconsistent-return-statements
-        """
-        Validate the input parameters and compares them against a schema.
-
-        Takes the input parameters dictionaries that will be used to generate the
-        LAMMPS input parameter and will be checked against a schema for validation.
-        """
-
+        """Structural validation of the parameters Dict (full pipeline runs at
+        namespace-validation and again in prepare_for_submission)."""
         parameters = value.get_dict()
-        if not any(key in parameters for key in ["md", "minimize"]):
-            return (
-                "If not using a script the type of calculation, either "
-                "'md' or 'minimize' must be given"
+        if "commands" not in parameters:
+            return "'parameters' must contain a 'commands' list of {command, args} objects"
+        if not isinstance(parameters["commands"], list):
+            return "'commands' must be a list"
+        if "schema_version" in parameters and not isinstance(parameters["schema_version"], str):
+            return f"Invalid 'schema_version', should be a string but got: {parameters['schema_version']}"
+        return None
+
+    @classmethod
+    def _validate_inputs(cls, value, ctx) -> Union[str, None]:
+        """Namespace-level validation: schema + denylist + sanitization + species."""
+        if "parameters" not in value:
+            return None
+        parameters = value["parameters"].get_dict()
+        settings = value["settings"].get_dict() if "settings" in value else {}
+        allow_unsafe_commands = bool(value.get("allow_unsafe_commands", orm.Bool(False)).value)
+        allow_unsafe_potentials = bool(value.get("allow_unsafe_potentials", orm.Bool(False)).value)
+        schema_version = resolve_schema_version(parameters, settings)
+        schema = load_schema(schema_version)
+        try:
+            validate_command_list(
+                parameters.get("commands"),
+                schema,
+                allow_unsafe_commands=allow_unsafe_commands,
+                allow_unsafe_potentials=allow_unsafe_potentials,
             )
+        except InputValidationError as exc:
+            return str(exc)
+        if "potential" in value and "structure" in value:
+            try:
+                check_species(value["potential"], value["structure"])
+            except Exception as exc:  # ValidationError
+                return str(exc)
+        return None
 
-        _file = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)),
-            "..",
-            "validation/schemas/lammps_schema.json",
+    # ------------------------------------------------------------------ preparation
+
+    def _get_commands(self) -> tuple[str, list[dict[str, Any]]]:
+        """Validate and normalize the command list; returns (schema_version, commands)."""
+        parameters = self.inputs.parameters.get_dict()
+        settings = self.inputs.settings.get_dict() if "settings" in self.inputs else {}
+        allow_unsafe_commands = bool(self.inputs.allow_unsafe_commands.value)
+        allow_unsafe_potentials = bool(self.inputs.allow_unsafe_potentials.value)
+        schema_version = resolve_schema_version(parameters, settings)
+        schema = load_schema(schema_version)
+        commands = validate_command_list(
+            parameters.get("commands"),
+            schema,
+            allow_unsafe_commands=allow_unsafe_commands,
+            allow_unsafe_potentials=allow_unsafe_potentials,
         )
+        return schema_version, commands
 
-        validate_against_schema(data=parameters, filename=_file)
+    def _atom_style(self, commands: list[dict[str, Any]]) -> str:
+        for entry in commands:
+            if entry["command"] == "atom_style":
+                return entry["args"][0] if entry["args"] else "atomic"
+        return "atomic"
 
     def prepare_for_submission(self, folder):
-        """
-        Create the input files from the input nodes passed to this instance of the `CalcJob`.
-        """
-        # pylint: disable=too-many-locals
-
-        # Get the name of the trajectory file
-        _trajectory_filename = self.inputs.metadata.options.trajectory_filename
-
-        # Get the name of the variables file
-        _variables_filename = self.inputs.metadata.options.variables_filename
-
-        # Get the name of the restart file
-        _restart_filename = self.inputs.metadata.options.restart_filename
-
-        # Get the name of the output file
-        _output_filename = self.inputs.metadata.options.output_filename
-
-        # Get the parameters dictionary so that they can be used for creating
-        # the input file
-        if "parameters" in self.inputs:
-            _parameters = self.inputs.parameters.get_dict()
-        else:
-            _parameters = {}
-
+        """Validate everything, re-scan the potential, and write the input files."""
         settings = self.inputs.settings.get_dict() if "settings" in self.inputs else {}
+        schema_version, commands = self._get_commands()
 
-        # Set the remote copy list and the symlink so that if one needs to use restartfiles from
-        # a previous calculations one can do so without problems
-        remote_copy_list = []
-        remote_symlink_list = []
-        local_copy_list = []
-        retrieve_temporary_list = []
-        retrieve_list = [
-            _output_filename,
-            _variables_filename,
-            _trajectory_filename,
-        ]
+        # Calc-time re-scan of the potential (stored scan_verdict is never trusted)
+        allow_unsafe_potentials = bool(self.inputs.allow_unsafe_potentials.value)
+        rescan_and_gate(self.inputs.potential, allow_unsafe_potentials=allow_unsafe_potentials)
+        check_species(self.inputs.potential, self.inputs.structure)
 
-        # Handle the restart file for simulations coming from previous runs
-        restart_data = self.handle_restartfiles(
-            settings=settings,
-            parameters=_parameters,
+        # restart handling: auto-rewrite the command list
+        local_copy_list: list = []
+        remote_copy_list: list = []
+        remote_symlink_list: list = []
+        restart_filename: str | None = None
+        if "input_restartfile" in self.inputs:
+            restart_filename = RESTART_FILENAME
+            local_copy_list.append(
+                (self.inputs.input_restartfile.uuid, self.inputs.input_restartfile.filename, RESTART_FILENAME)
+            )
+        if "parent_folder" in self.inputs:
+            symlink = settings.get("parent_folder_symlink", self._default_symlink_usage)
+            prev = settings.get("previous_restartfile", RESTART_FILENAME)
+            remote_path = f"{self.inputs.parent_folder.get_remote_path()}/{prev}"
+            entry = (self.inputs.parent_folder.computer.uuid, remote_path, PARENT_RESTART_FILENAME)
+            (remote_symlink_list if symlink else remote_copy_list).append(entry)
+            restart_filename = PARENT_RESTART_FILENAME
+        if restart_filename is not None:
+            commands = rewrite_for_restart(commands, restart_filename)
+
+        # auto-insert read_data and the default binary dump
+        commands = ensure_read_data(commands, STRUCTURE_FILENAME)
+        dump_every = settings.get("dump_every", 100)
+        commands = ensure_default_dump(commands, dump_every=dump_every)
+
+        # write structure file
+        structure_content, _ = generate_lammps_structure(
+            self.inputs.structure, self._atom_style(commands)
         )
-        _read_restart_filename = restart_data.get("restart_file", None)
-        remote_copy_list += restart_data.get("remote_copy_list", [])
-        remote_symlink_list += restart_data.get("remote_symlink_list", [])
-        local_copy_list += restart_data.get("local_copy_list", [])
-        retrieve_list += restart_data.get("retrieve_list", [])
-        retrieve_temporary_list += restart_data.get("retrieve_temporary_list", [])
+        with folder.open(STRUCTURE_FILENAME, "w") as handle:
+            handle.write(structure_content)
 
-        # Generate the content of the structure file based on the input
-        # structure
-        structure_filecontent, _ = generate_lammps_structure(
-            self.inputs.structure,
-            self.inputs.potential.atom_style,
-        )
+        # write the potential file
+        with folder.open(POTENTIAL_FILENAME, "wb") as handle:
+            handle.write(self.inputs.potential.read_bytes())
 
-        # Get the name of the structure file and write it to the remote folder
-        _structure_filename = self.inputs.metadata.options.structure_filename
+        # write the rendered input script
+        with folder.open(INPUT_FILENAME, "w") as handle:
+            handle.write(render_input_in(commands))
 
-        with folder.open(_structure_filename, "w") as handle:
-            handle.write(structure_filecontent)
-
-        # Write the potential to the remote folder
-        with folder.open(self._POTENTIAL_FILENAME, "wb") as handle:
-            # Read the contents of the potential file in binary mode
-            with self.inputs.potential.open(mode="rb") as potential_handle:
-                potential_content = potential_handle.read()
-
-            handle.write(potential_content)
-
-        # Write the input file content. This function will also check the
-        # sanity of the passed parameters when comparing it to a schema
-        input_filecontent = generate_input_file(
-            potential=self.inputs.potential,
-            structure=self.inputs.structure,
-            parameters=_parameters,
-            restart_filename=_restart_filename,
-            trajectory_filename=_trajectory_filename,
-            variables_filename=_variables_filename,
-            read_restart_filename=_read_restart_filename,
-        )
-
-        # Get the name of the input file, and write it to the remote folder
-        _input_filename = self.inputs.metadata.options.input_filename
-
-        with folder.open(_input_filename, "w") as handle:
-            handle.write(input_filecontent)
-
-        cmdline_params = ["-in", _input_filename]
-
-        if "settings" in self.inputs:
-            settings = self.inputs.settings.get_dict()
-            cmdline_params += settings.get("additional_cmdline_params", [])
+        # command line: -in is always set by the plugin; user extras are filtered
+        cmdline_params = ["-in", INPUT_FILENAME]
+        cmdline_params += filter_cmdline_params(settings.get("additional_cmdline_params", []))
 
         codeinfo = datastructures.CodeInfo()
-        # Command line variables to ensure that the input file from LAMMPS can
-        # be read
         codeinfo.cmdline_params = cmdline_params
-        # Set the code uuid
         codeinfo.code_uuid = self.inputs.code.uuid
-        # Set the name of the stdout
-        codeinfo.stdout_name = _output_filename
+        codeinfo.stdout_name = OUTPUT_FILENAME
 
-        # Generate the datastructure for the calculation information
+        retrieve_list = [OUTPUT_FILENAME, LOG_FILENAME, *output_filenames(commands)]
+        retrieve_list += settings.get("additional_retrieve_list", [])
+
         calcinfo = datastructures.CalcInfo()
         calcinfo.local_copy_list = local_copy_list
         calcinfo.remote_copy_list = remote_copy_list
         calcinfo.remote_symlink_list = remote_symlink_list
-        # Define the list of temporary files that will be retrieved
-        calcinfo.retrieve_temporary_list = retrieve_temporary_list
-        # Set the files that must be retrieved
-        calcinfo.retrieve_list = retrieve_list
-        calcinfo.retrieve_list += settings.get("additional_retrieve_list", [])
-        # Set the information of the code into the calculation datastructure
+        calcinfo.retrieve_list = list(dict.fromkeys(retrieve_list))
         calcinfo.codes_info = [codeinfo]
-
         return calcinfo
-
-    def handle_restartfiles(
-        self,
-        settings: dict,
-        parameters: dict,
-    ) -> dict:
-        """Get the information needed to handle the restartfiles
-
-        :param settings: Additional settings that control the ``LAMMPS`` calculation
-        :type settings: dict
-        :param parameters: Parameters that control the input script generated for the ``LAMMPS`` calculation
-        :type parameters: dict
-        :raises aiida.common.exceptions.InputValidationError: if the name of the given restart file is not in the \
-            remote folder
-        :return: dictionary with the information about how to handle the restartfile either for parsing, \
-            storage or input
-        :rtype: dict
-        """
-        local_copy_list = []
-        remote_symlink_list = []
-        remote_copy_list = []
-        retrieve_list = []
-        retrieve_temporary_list = []
-        # If there is a restartfile set its name to the input variables and
-        # write it in the remote folder
-        if "input_restartfile" in self.inputs:
-            _read_restart_filename = self.inputs.metadata.options.restart_filename
-            local_copy_list.append(
-                (
-                    self.inputs.input_restartfile.uuid,
-                    self.inputs.input_restartfile.filename,
-                    self.inputs.metadata.options.restart_filename,
-                )
-            )
-        else:
-            _read_restart_filename = None
-
-        # check if there is a parent folder to restart the simulation from a previous run
-        if "parent_folder" in self.inputs:
-            # Check if one should do symlinks or if one should copy the files
-            # By default symlinks are used as the file can be quite large
-            symlink = settings.pop("parent_folder_symlink", self._default_symlink_usage)
-            # Find the name of the previous restartfile, if none is given the default one is assumed
-            # Setting the name here will mean that if the input file is generated from the parameters
-            # that this name will be used
-            _read_restart_filename = settings.pop(
-                "previous_restartfile", self.inputs.metadata.options.restart_filename
-            )
-
-            if symlink:
-                # Symlink the old restart file to the new one in the current directory
-                remote_symlink_list.append(
-                    (
-                        self.inputs.parent_folder.computer.uuid,
-                        os.path.join(
-                            self.inputs.parent_folder.get_remote_path(),
-                            _read_restart_filename,
-                        ),
-                        "input_lammps.restart",
-                    )
-                )
-                _read_restart_filename = "input_lammps.restart"
-            else:
-                # Copy the old restart file to the current directory
-                remote_copy_list.append(
-                    (
-                        self.inputs.parent_folder.computer.uuid,
-                        os.path.join(
-                            self.inputs.parent_folder.get_remote_path(),
-                            _read_restart_filename,
-                        ),
-                        "input_lammps.restart",
-                    )
-                )
-                _read_restart_filename = "input_lammps.restart"
-
-        # Add the restart file to the list of files to be retrieved if we want to store it in the
-        # database
-        if "restart" in parameters and settings.get("store_restart", False):
-            if parameters.get("restart", {}).get("print_final", False):
-                retrieve_list.append(self.inputs.metadata.options.restart_filename)
-            if parameters.get("restart", {}).get("print_intermediate", False):
-                retrieve_temporary_list.append(
-                    f"{self.inputs.metadata.options.restart_filename}*"
-                )
-        data = {
-            "remote_copy_list": remote_copy_list,
-            "remote_symlink_list": remote_symlink_list,
-            "local_copy_list": local_copy_list,
-            "restart_file": _read_restart_filename,
-            "retrieve_list": retrieve_list,
-            "retrieve_temporary_list": retrieve_temporary_list,
-        }
-        return data

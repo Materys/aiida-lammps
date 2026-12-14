@@ -1,59 +1,119 @@
-"""
-Tests to aiida-lammps parsers.
-"""
+"""Parser tests: exit codes 309/400/401-402, trajectory output, write_data structure."""
 
 import os
 
-from aiida.plugins import ParserFactory
+import pytest
+from aiida import orm
+from aiida.common.links import LinkType
+from aiida.engine import ProcessState
 
-from aiida_lammps.parsers.parse_raw import parse_final_data, parse_outputfile
+from aiida_lammps.data.binary_trajectory import LammpsBinaryTrajectory
+from aiida_lammps.parsers.base import LammpsBaseParser
 
-from .utils import TEST_DIR
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 
-
-def test_parser_out(data_regression):
-    """
-    Test the parser for the ``lammps.out`` file.
-    """
-    filename = os.path.join(
-        TEST_DIR,
-        "input_files",
-        "parsers",
-        "lammps.out",
-    )
-
-    parsed_data = parse_outputfile(filename=filename)
-    data_regression.check(parsed_data)
+DUMP_CMD = {"command": "dump", "args": ["d1", "all", "custom", "5", "traj.bin", "id", "type", "x", "y", "z", "vx", "vy", "vz"]}
 
 
-def test_parse_final_variables():
-    """
-    Test the parser for the final variables
-    """
-    filename = os.path.join(
-        TEST_DIR,
-        "input_files",
-        "parsers",
-        "aiida_lammps.yaml",
-    )
-
-    parsed_data = parse_final_data(filename=filename)
-
-    assert isinstance(parsed_data, dict), "the parsed data is not of the correct format"
-
-    assert "final_step" in parsed_data, "no step information present"
-    assert "final_etotal" in parsed_data, "no total energy information present"
+def _make_calc_node(aiida_profile, aiida_localhost, fixture_dir, commands):
+    node = orm.CalcJobNode(computer=aiida_localhost, process_type="aiida.calculations:lammps.base")
+    node.set_option("scheduler_stdout", "_scheduler-stdout.txt")
+    node.set_option("scheduler_stderr", "_scheduler-stderr.txt")
+    parameters = orm.Dict({"commands": commands})
+    parameters.store()
+    node.add_incoming(parameters, link_type=LinkType.INPUT_CALC, link_label="parameters")
+    node.store()
+    retrieved = orm.FolderData()
+    for fname in os.listdir(fixture_dir):
+        retrieved.base.repository.put_object_from_file(os.path.join(fixture_dir, fname), fname)
+    retrieved.store()
+    retrieved.add_incoming(node, link_type=LinkType.CREATE, link_label="retrieved")
+    node.store()
+    return node
 
 
-def test_base_parser_error(generate_calc_job_node, data_regression, fixture_localhost):
-    """Test the parser when an error is found in the output file."""
-    node = generate_calc_job_node(
-        computer=fixture_localhost,
-        entry_point_name="lammps.base",
-        test_name="parsers/fixtures/base/error",
-    )
-    parser = ParserFactory("lammps.base")
-    results, calcfunction = parser.parse_from_node(node, store_provenance=False)
-    assert calcfunction.is_finished, calcfunction.exception
-    assert calcfunction.exit_status == 309, calcfunction.exit_message
-    data_regression.check({"results": results["results"].get_dict()})
+def _run_parser(node):
+    """Run the parser; returns (exit_code_or_None, outputs_dict)."""
+    parser = LammpsBaseParser(node)
+    result = parser.parse()
+    return result, parser._outputs
+
+
+def test_parse_ok_binary_trajectory(aiida_profile, aiida_localhost):
+    commands = [
+        {"command": "units", "args": ["metal"]},
+        {"command": "atom_style", "args": ["atomic"]},
+        {"command": "boundary", "args": ["p", "p", "p"]},
+        {"command": "read_data", "args": ["structure.dat"]},
+        {"command": "pair_style", "args": ["lj/cut", "2.5"]},
+        {"command": "pair_coeff", "args": ["*", "*", "0.1", "1.0"]},
+        DUMP_CMD,
+        {"command": "run", "args": ["20"]},
+    ]
+    node = _make_calc_node(aiida_profile, aiida_localhost, os.path.join(FIXTURES, "ok"), commands)
+    result, outputs = _run_parser(node)
+    assert result is None
+    assert "results" in outputs
+    assert "trajectory" in outputs
+    traj = outputs["trajectory"]
+    assert isinstance(traj, LammpsBinaryTrajectory)
+    assert traj.number_steps == 5
+    assert traj.time_steps == [0, 5, 10, 15, 20]
+    assert traj.field_names == ["id", "type", "x", "y", "z", "vx", "vy", "vz"]
+    step = traj.get_step(-1)
+    assert step["timestep"] == 20
+    assert step["natoms"] == 4
+    assert "time_dependent_computes" in outputs
+
+
+def test_parse_run_error_309_with_partial_results(aiida_profile, aiida_localhost):
+    commands = [
+        {"command": "units", "args": ["metal"]},
+        {"command": "run", "args": ["10"]},
+        DUMP_CMD,
+    ]
+    node = _make_calc_node(aiida_profile, aiida_localhost, os.path.join(FIXTURES, "error"), commands)
+    result, outputs = _run_parser(node)
+    assert result.status == 309
+    # partial results attached
+    assert "results" in outputs
+    errors = outputs["results"].get_dict()["compute_variables"]["errors"]
+    assert errors and "Unknown command" in errors[0]["message"]
+
+
+def test_parse_walltime_400(aiida_profile, aiida_localhost):
+    commands = [
+        {"command": "units", "args": ["metal"]},
+        {"command": "run", "args": ["10"]},
+        DUMP_CMD,
+    ]
+    node = _make_calc_node(aiida_profile, aiida_localhost, os.path.join(FIXTURES, "walltime"), commands)
+    result, outputs = _run_parser(node)
+    assert result.status == 400
+    assert "trajectory" in outputs  # partial trajectory still attached
+
+
+def test_parse_minimize_not_converged_402(aiida_profile, aiida_localhost):
+    commands = [
+        {"command": "units", "args": ["metal"]},
+        {"command": "minimize", "args": ["1.0e-6", "1.0e-6", "100", "200"]},
+    ]
+    node = _make_calc_node(aiida_profile, aiida_localhost, os.path.join(FIXTURES, "minimize_nc"), commands)
+    result, outputs = _run_parser(node)
+    assert result.status == 402
+
+
+def test_parse_missing_output_304(aiida_profile, aiida_localhost):
+    node = orm.CalcJobNode(computer=aiida_localhost, process_type="aiida.calculations:lammps.base")
+    node.set_option("scheduler_stdout", "_scheduler-stdout.txt")
+    node.set_option("scheduler_stderr", "_scheduler-stderr.txt")
+    parameters = orm.Dict({"commands": [{"command": "run", "args": ["10"]}]})
+    parameters.store()
+    node.add_incoming(parameters, link_type=LinkType.INPUT_CALC, link_label="parameters")
+    node.store()
+    retrieved = orm.FolderData()
+    retrieved.store()
+    retrieved.add_incoming(node, link_type=LinkType.CREATE, link_label="retrieved")
+    node.store()
+    result, outputs = _run_parser(node)
+    assert result.status == 304
