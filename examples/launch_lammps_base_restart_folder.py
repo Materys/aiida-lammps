@@ -22,7 +22,9 @@ def generate_structure() -> orm.StructureData:
     ]
     structure = orm.StructureData(cell=cell)
     structure.append_atom(position=(0.0, 0.0, 0.0), symbols="Fe", name="Fe1")
-    structure.append_atom(position=(1.424058, 1.424058, 1.424058), symbols="Fe", name="Fe2")
+    structure.append_atom(
+        position=(1.424058, 1.424058, 1.424058), symbols="Fe", name="Fe2"
+    )
     return structure
 
 
@@ -43,15 +45,21 @@ def main(code: orm.Code) -> orm.CalcJobNode:
     structure = generate_structure()
     potential = LammpsPotentialData.from_file(
         io.BytesIO(b"# lj potential for Fe\nspecies: Fe\n"),
-        pair_style="lj/cut", species=["Fe"], filename="lj_fe.txt",
+        pair_style="lj/cut",
+        species=["Fe"],
+        filename="lj_fe.txt",
     )
     calculation = CalculationFactory("lammps.base")
     options = {"resources": {"num_machines": 1}}
 
     _, node = run_get_node(
         calculation,
-        code=code, structure=structure, potential=potential,
-        parameters=orm.Dict({"commands": [*base_commands(), {"command": "run", "args": ["50"]}]}),
+        code=code,
+        structure=structure,
+        potential=potential,
+        parameters=orm.Dict(
+            {"commands": [*base_commands(), {"command": "run", "args": ["50"]}]}
+        ),
         metadata={"options": options},
     )
     print(f"First run: {node} (exit {node.exit_status})")
@@ -59,8 +67,12 @@ def main(code: orm.Code) -> orm.CalcJobNode:
     # restart from the remote folder of the first run
     _, node_restart = run_get_node(
         calculation,
-        code=code, structure=structure, potential=potential,
-        parameters=orm.Dict({"commands": [*base_commands(), {"command": "run", "args": ["100"]}]}),
+        code=code,
+        structure=structure,
+        potential=potential,
+        parameters=orm.Dict(
+            {"commands": [*base_commands(), {"command": "run", "args": ["100"]}]}
+        ),
         parent_folder=node.outputs.remote_folder,
         metadata={"options": options},
     )

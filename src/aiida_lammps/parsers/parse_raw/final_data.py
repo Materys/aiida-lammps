@@ -1,12 +1,10 @@
 """Set of functions to parse the files containing the final variables printed by LAMMPS"""
 
-from typing import Optional
-
 import yaml
 
 
 def parse_final_data(
-    filename: Optional[str] = None, file_contents: Optional[str] = None
+    filename: str | None = None, file_contents: str | None = None
 ) -> dict:
     """
     Read the yaml file with the global final data.

@@ -4,21 +4,25 @@ import json
 import os
 import subprocess
 
-import pytest
 from aiida.common.exceptions import ValidationError
+import pytest
 
 from aiida_lammps import potcheck
 
 FIXTURES = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "tools", "potcheck", "tests", "fixtures",
+    "tools",
+    "potcheck",
+    "tests",
+    "fixtures",
 )
 BENIGN = os.path.join(FIXTURES, "benign.pkl")
 MALICIOUS = os.path.join(FIXTURES, "malicious_posix_system.pkl")
 MALICIOUS_OS = os.path.join(FIXTURES, "malicious_os_system.pkl")
 
 pytestmark = pytest.mark.skipif(
-    not os.path.exists(BENIGN), reason="potcheck fixtures not generated (run tools/potcheck/tests/make_fixtures.py)"
+    not os.path.exists(BENIGN),
+    reason="potcheck fixtures not generated (run tools/potcheck/tests/make_fixtures.py)",
 )
 
 

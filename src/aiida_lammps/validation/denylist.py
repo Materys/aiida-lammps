@@ -31,41 +31,133 @@ Covered vectors (LAMMPS 13 Nov 2026, commit e6dfbdf57f):
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
 class DenylistEntry:
     """One denylisted command/style/function with source evidence."""
 
-    kind: str  # 'command' | 'fix_style' | 'pair_style' | 'dump_format' | 'variable_style'
+    kind: (
+        str  # 'command' | 'fix_style' | 'pair_style' | 'dump_format' | 'variable_style'
+    )
     value: str
     reason: str
     evidence: str = ""
 
 
 DENYLIST: tuple[DenylistEntry, ...] = (
-    DenylistEntry("command", "shell", "arbitrary OS command execution via system()", "src/input.cpp:1348"),
-    DenylistEntry("command", "python", "arbitrary Python execution", "src/PYTHON/lmppython.cpp"),
-    DenylistEntry("command", "plugin", "dlopen of arbitrary shared objects (plugin load)", "src/PLUGIN/plugin.cpp:123"),
-    DenylistEntry("command", "mdi", "MDI TCP listener / engine control", "src/MDI/library_mdi.cpp"),
-    DenylistEntry("command", "geturl", "arbitrary URL fetch from the input script", "src/EXTRA-COMMAND/geturl.cpp"),
-    DenylistEntry("command", "kim", "KIM model driver interaction / execution", "src/KIM/"),
-    DenylistEntry("fix_style", "imd", "socket connection to external IMD driver", "src/MISC/fix_imd.cpp"),
-    DenylistEntry("fix_style", "ipi", "socket connection to external i-PI driver", "src/MISC/fix_ipi.cpp"),
-    DenylistEntry("fix_style", "shell", "shell command execution from a fix", "src/EXTRA-FIX/fix_shell.cpp"),
-    DenylistEntry("fix_style", "python", "arbitrary Python execution from a fix", "src/PYTHON/fix_python.cpp"),
-    DenylistEntry("fix_style", "mdi_engine", "MDI engine control from a fix", "src/MDI/fix_mdi_engine.cpp"),
-    DenylistEntry("fix_style", "mdi_qm", "MDI QM coupling from a fix", "src/MDI/fix_mdi_qm.cpp"),
-    DenylistEntry("fix_style", "mdi_qmmm", "MDI QM/MM coupling from a fix", "src/MDI/fix_mdi_qmmm.cpp"),
-    DenylistEntry("pair_style", "runner", "delegates to an external model server (ML-RUNNER)", "src/ML-RUNNER/pair_runner.cpp"),
-    DenylistEntry("pair_style", "kim", "KIM model driver execution", "src/KIM/pair_kim.cpp"),
-    DenylistEntry("pair_style", "python", "arbitrary Python pair style", "src/PYTHON/pair_python.cpp"),
-    DenylistEntry("dump_format", "movie", "ffmpeg command string passed to popen()", "src/GRAPHICS/dump_movie.cpp:68"),
-    DenylistEntry("dump_format", "molfile", "dlopen of the molfile plugin library", "src/MOLFILE/molfile_interface.cpp:256"),
-    DenylistEntry("variable_style", "getenv", "reads environment variables into the script", "src/variable.cpp:529"),
-    DenylistEntry("variable_style", "file", "reads an arbitrary file into a variable", "src/variable.cpp:475"),
-    DenylistEntry("variable_style", "atomfile", "reads an arbitrary per-atom file into a variable", "src/variable.cpp:475"),
+    DenylistEntry(
+        "command",
+        "shell",
+        "arbitrary OS command execution via system()",
+        "src/input.cpp:1348",
+    ),
+    DenylistEntry(
+        "command", "python", "arbitrary Python execution", "src/PYTHON/lmppython.cpp"
+    ),
+    DenylistEntry(
+        "command",
+        "plugin",
+        "dlopen of arbitrary shared objects (plugin load)",
+        "src/PLUGIN/plugin.cpp:123",
+    ),
+    DenylistEntry(
+        "command", "mdi", "MDI TCP listener / engine control", "src/MDI/library_mdi.cpp"
+    ),
+    DenylistEntry(
+        "command",
+        "geturl",
+        "arbitrary URL fetch from the input script",
+        "src/EXTRA-COMMAND/geturl.cpp",
+    ),
+    DenylistEntry(
+        "command", "kim", "KIM model driver interaction / execution", "src/KIM/"
+    ),
+    DenylistEntry(
+        "fix_style",
+        "imd",
+        "socket connection to external IMD driver",
+        "src/MISC/fix_imd.cpp",
+    ),
+    DenylistEntry(
+        "fix_style",
+        "ipi",
+        "socket connection to external i-PI driver",
+        "src/MISC/fix_ipi.cpp",
+    ),
+    DenylistEntry(
+        "fix_style",
+        "shell",
+        "shell command execution from a fix",
+        "src/EXTRA-FIX/fix_shell.cpp",
+    ),
+    DenylistEntry(
+        "fix_style",
+        "python",
+        "arbitrary Python execution from a fix",
+        "src/PYTHON/fix_python.cpp",
+    ),
+    DenylistEntry(
+        "fix_style",
+        "mdi_engine",
+        "MDI engine control from a fix",
+        "src/MDI/fix_mdi_engine.cpp",
+    ),
+    DenylistEntry(
+        "fix_style", "mdi_qm", "MDI QM coupling from a fix", "src/MDI/fix_mdi_qm.cpp"
+    ),
+    DenylistEntry(
+        "fix_style",
+        "mdi_qmmm",
+        "MDI QM/MM coupling from a fix",
+        "src/MDI/fix_mdi_qmmm.cpp",
+    ),
+    DenylistEntry(
+        "pair_style",
+        "runner",
+        "delegates to an external model server (ML-RUNNER)",
+        "src/ML-RUNNER/pair_runner.cpp",
+    ),
+    DenylistEntry(
+        "pair_style", "kim", "KIM model driver execution", "src/KIM/pair_kim.cpp"
+    ),
+    DenylistEntry(
+        "pair_style",
+        "python",
+        "arbitrary Python pair style",
+        "src/PYTHON/pair_python.cpp",
+    ),
+    DenylistEntry(
+        "dump_format",
+        "movie",
+        "ffmpeg command string passed to popen()",
+        "src/GRAPHICS/dump_movie.cpp:68",
+    ),
+    DenylistEntry(
+        "dump_format",
+        "molfile",
+        "dlopen of the molfile plugin library",
+        "src/MOLFILE/molfile_interface.cpp:256",
+    ),
+    DenylistEntry(
+        "variable_style",
+        "getenv",
+        "reads environment variables into the script",
+        "src/variable.cpp:529",
+    ),
+    DenylistEntry(
+        "variable_style",
+        "file",
+        "reads an arbitrary file into a variable",
+        "src/variable.cpp:475",
+    ),
+    DenylistEntry(
+        "variable_style",
+        "atomfile",
+        "reads an arbitrary per-atom file into a variable",
+        "src/variable.cpp:475",
+    ),
 )
 
 # ``pair_style mliap`` (all modes, incl. ``unified``) loads machine-learning
@@ -74,11 +166,21 @@ DENYLIST: tuple[DenylistEntry, ...] = (
 # verdict of ``allow`` (a ``deny`` verdict is absolute).
 MLIP_PAIR_STYLES: tuple[str, ...] = ("mliap",)
 
-DENIED_COMMANDS: dict[str, DenylistEntry] = {e.value: e for e in DENYLIST if e.kind == "command"}
-DENIED_FIX_STYLES: dict[str, DenylistEntry] = {e.value: e for e in DENYLIST if e.kind == "fix_style"}
-DENIED_PAIR_STYLES: dict[str, DenylistEntry] = {e.value: e for e in DENYLIST if e.kind == "pair_style"}
-DENIED_DUMP_FORMATS: dict[str, DenylistEntry] = {e.value: e for e in DENYLIST if e.kind == "dump_format"}
-DENIED_VARIABLE_STYLES: dict[str, DenylistEntry] = {e.value: e for e in DENYLIST if e.kind == "variable_style"}
+DENIED_COMMANDS: dict[str, DenylistEntry] = {
+    e.value: e for e in DENYLIST if e.kind == "command"
+}
+DENIED_FIX_STYLES: dict[str, DenylistEntry] = {
+    e.value: e for e in DENYLIST if e.kind == "fix_style"
+}
+DENIED_PAIR_STYLES: dict[str, DenylistEntry] = {
+    e.value: e for e in DENYLIST if e.kind == "pair_style"
+}
+DENIED_DUMP_FORMATS: dict[str, DenylistEntry] = {
+    e.value: e for e in DENYLIST if e.kind == "dump_format"
+}
+DENIED_VARIABLE_STYLES: dict[str, DenylistEntry] = {
+    e.value: e for e in DENYLIST if e.kind == "variable_style"
+}
 
 
 def find_denylist_hit(command: str, args: list[str]) -> DenylistEntry | None:

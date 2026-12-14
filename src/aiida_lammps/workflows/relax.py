@@ -11,7 +11,7 @@ from __future__ import annotations
 from aiida import orm
 from aiida.engine import ProcessHandlerReport, process_handler
 
-from aiida_lammps.calculations.base import LammpsBaseCalculation, RESTART_FILENAME
+from aiida_lammps.calculations.base import RESTART_FILENAME, LammpsBaseCalculation
 from aiida_lammps.workflows.base import LammpsBaseWorkChain
 
 
@@ -22,19 +22,27 @@ class LammpsRelaxWorkChain(LammpsBaseWorkChain):
     def define(cls, spec):
         super().define(spec)
         spec.input(
-            "etol", valid_type=orm.Float, default=lambda: orm.Float(1.0e-6),
+            "etol",
+            valid_type=orm.Float,
+            default=lambda: orm.Float(1.0e-6),
             help="Energy tolerance for the minimize command",
         )
         spec.input(
-            "ftol", valid_type=orm.Float, default=lambda: orm.Float(1.0e-6),
+            "ftol",
+            valid_type=orm.Float,
+            default=lambda: orm.Float(1.0e-6),
             help="Force tolerance for the minimize command",
         )
         spec.input(
-            "maxiter", valid_type=orm.Int, default=lambda: orm.Int(1000),
+            "maxiter",
+            valid_type=orm.Int,
+            default=lambda: orm.Int(1000),
             help="Maximum number of minimization iterations",
         )
         spec.input(
-            "maxeval", valid_type=orm.Int, default=lambda: orm.Int(10000),
+            "maxeval",
+            valid_type=orm.Int,
+            default=lambda: orm.Int(10000),
             help="Maximum number of force/energy evaluations",
         )
         spec.exit_code(
@@ -48,7 +56,9 @@ class LammpsRelaxWorkChain(LammpsBaseWorkChain):
         super().setup()
         parameters = self.ctx.inputs.parameters.get_dict()
         commands = list(parameters.get("commands", []))
-        if not any(c.get("command") == "minimize" for c in commands if isinstance(c, dict)):
+        if not any(
+            c.get("command") == "minimize" for c in commands if isinstance(c, dict)
+        ):
             commands.append(
                 {
                     "command": "minimize",
@@ -60,7 +70,9 @@ class LammpsRelaxWorkChain(LammpsBaseWorkChain):
                     ],
                 }
             )
-        if not any(c.get("command") == "write_restart" for c in commands if isinstance(c, dict)):
+        if not any(
+            c.get("command") == "write_restart" for c in commands if isinstance(c, dict)
+        ):
             commands.append({"command": "write_restart", "args": [RESTART_FILENAME]})
         parameters["commands"] = commands
         self.ctx.inputs.parameters = orm.Dict(parameters)
@@ -85,7 +97,9 @@ class LammpsRelaxWorkChain(LammpsBaseWorkChain):
             self._restart_from(calculation, "structure")
             action = "restarting from the last structure"
         else:
-            self.report_error_handled(calculation, "no restart source available, aborting...")
+            self.report_error_handled(
+                calculation, "no restart source available, aborting..."
+            )
             return ProcessHandlerReport(
                 True,
                 self.exit_codes.ERROR_RELAX_NOT_CONVERGED,  # pylint: disable=no-member

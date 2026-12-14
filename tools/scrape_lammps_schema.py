@@ -18,12 +18,12 @@ the bundled schema would change.
 from __future__ import annotations
 
 import argparse
-import datetime
+import datetime as dt
 import json
+from pathlib import Path
 import re
 import subprocess
 import sys
-from pathlib import Path
 
 # The toctree of doc/src/commands_list.rst plus the general-command category
 # pages list the command doc pages (one per LAMMPS input-script command). The
@@ -95,9 +95,11 @@ def git_commit(src: Path) -> str:
     try:
         return subprocess.run(
             ["git", "-C", str(src), "rev-parse", "HEAD"],
-            capture_output=True, text=True, check=True,
+            capture_output=True,
+            text=True,
+            check=True,
         ).stdout.strip()
-    except Exception:
+    except (subprocess.CalledProcessError, OSError):
         return "unknown"
 
 
@@ -133,7 +135,13 @@ def scrape_commands(doc_src: Path) -> list[str]:
 def parse_command_doc(path: Path) -> dict:
     """Parse one command's .rst for syntax alternatives, arg enums, filename args."""
     text = path.read_text(encoding="utf8", errors="replace")
-    info: dict = {"syntax": [], "min_args": 0, "max_args": None, "enums": {}, "filename_args": []}
+    info: dict = {
+        "syntax": [],
+        "min_args": 0,
+        "max_args": None,
+        "enums": {},
+        "filename_args": [],
+    }
     m = SYNTAX_BLOCK_RE.search(text)
     syntax_lines: list[list[str]] = []
     if m:
@@ -217,9 +225,17 @@ def scrape_styles(lammps_src: Path) -> dict:
                     prev = styles.get(style)
                     if prev is not None and prev.get("required_package") is None:
                         continue
-                    acc = {"GPU": "g", "INTEL": "i", "KOKKOS": "k", "OPENMP": "o", "OPT": "t"}.get(pkg, "")
+                    acc = {
+                        "GPU": "g",
+                        "INTEL": "i",
+                        "KOKKOS": "k",
+                        "OPENMP": "o",
+                        "OPT": "t",
+                    }.get(pkg, "")
                     if acc:
-                        prev_acc = styles.setdefault(style, {"required_package": None, "accelerated": ""})
+                        prev_acc = styles.setdefault(
+                            style, {"required_package": None, "accelerated": ""}
+                        )
                         if acc not in prev_acc["accelerated"]:
                             prev_acc["accelerated"] += acc
                     continue
@@ -248,7 +264,7 @@ def build_schema(lammps_src: Path, release: str) -> dict:
         "schema_version": f"lammps-{release}",
         "lammps_release": lammps_version(lammps_src),
         "generated_from": f"lammps source tree @ {git_commit(lammps_src)}",
-        "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "style_commands": STYLE_COMMANDS,
         "commands": command_table,
         "style_families": scrape_styles(lammps_src),
@@ -258,9 +274,20 @@ def build_schema(lammps_src: Path, release: str) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lammps-src", type=Path, required=True, help="Path to the pinned LAMMPS source checkout")
-    parser.add_argument("--release", default=None, help="Release slug for schema_version (default: from version.h)")
-    parser.add_argument("--output", type=Path, required=True, help="Where to write the JSON schema")
+    parser.add_argument(
+        "--lammps-src",
+        type=Path,
+        required=True,
+        help="Path to the pinned LAMMPS source checkout",
+    )
+    parser.add_argument(
+        "--release",
+        default=None,
+        help="Release slug for schema_version (default: from version.h)",
+    )
+    parser.add_argument(
+        "--output", type=Path, required=True, help="Where to write the JSON schema"
+    )
     args = parser.parse_args(argv)
 
     release = args.release or lammps_version(args.lammps_src)
@@ -268,10 +295,14 @@ def main(argv: list[str] | None = None) -> int:
     release_slug = re.sub(r"\s+", "", release)
     schema = build_schema(args.lammps_src, release_slug)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(schema, indent=2, sort_keys=True) + "\n", encoding="utf8")
+    args.output.write_text(
+        json.dumps(schema, indent=2, sort_keys=True) + "\n", encoding="utf8"
+    )
     n_cmds = len(schema["commands"])
     n_styles = sum(len(f["styles"]) for f in schema["style_families"].values())
-    print(f"Wrote {args.output}: {n_cmds} commands, {n_styles} styles, schema_version={schema['schema_version']}")
+    print(
+        f"Wrote {args.output}: {n_cmds} commands, {n_styles} styles, schema_version={schema['schema_version']}"
+    )
     return 0
 
 

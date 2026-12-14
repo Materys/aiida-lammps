@@ -3,9 +3,8 @@
 import io
 import os
 
-import pytest
-from aiida import orm
 from aiida.common.exceptions import ValidationError
+import pytest
 
 from aiida_lammps.data.potential import (
     LammpsPotentialData,
@@ -13,11 +12,13 @@ from aiida_lammps.data.potential import (
     kind_potential_symbol,
     rescan_and_gate,
 )
-from aiida_lammps import potcheck
 
 FIXTURES = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "tools", "potcheck", "tests", "fixtures",
+    "tools",
+    "potcheck",
+    "tests",
+    "fixtures",
 )
 BENIGN = os.path.join(FIXTURES, "benign.pkl")
 MALICIOUS = os.path.join(FIXTURES, "malicious_posix_system.pkl")
@@ -25,7 +26,10 @@ MALICIOUS = os.path.join(FIXTURES, "malicious_posix_system.pkl")
 
 def test_from_file_text_potential(aiida_profile):
     node = LammpsPotentialData.from_file(
-        io.BytesIO(b"# ace-like\nelements: [Al]\n"), pair_style="pace", species=["Al"], filename="p.yace"
+        io.BytesIO(b"# ace-like\nelements: [Al]\n"),
+        pair_style="pace",
+        species=["Al"],
+        filename="p.yace",
     )
     assert node.pair_style == "pace"
     assert node.species == ["Al"]
@@ -35,7 +39,9 @@ def test_from_file_text_potential(aiida_profile):
 
 def test_from_file_malicious_denied_at_creation(aiida_profile):
     with pytest.raises(ValidationError, match="denied"):
-        LammpsPotentialData.from_file(MALICIOUS, pair_style="mliap unified", filename="evil.pth")
+        LammpsPotentialData.from_file(
+            MALICIOUS, pair_style="mliap unified", filename="evil.pth"
+        )
 
 
 def test_from_file_benign_mlip(aiida_profile):
@@ -72,11 +78,17 @@ def test_forged_verdict_attribute_rescan_rejects(aiida_profile):
 
 def test_species_check(aiida_profile, structure_al):
     good = LammpsPotentialData.from_file(
-        io.BytesIO(b"species: Al\n"), pair_style="lj/cut", species=["Al"], filename="p.txt"
+        io.BytesIO(b"species: Al\n"),
+        pair_style="lj/cut",
+        species=["Al"],
+        filename="p.txt",
     )
     check_species(good, structure_al)  # no error
     bad = LammpsPotentialData.from_file(
-        io.BytesIO(b"species: Fe\n"), pair_style="lj/cut", species=["Fe"], filename="p2.txt"
+        io.BytesIO(b"species: Fe\n"),
+        pair_style="lj/cut",
+        species=["Fe"],
+        filename="p2.txt",
     )
     with pytest.raises(ValidationError, match="not in the potential"):
         check_species(bad, structure_al)
@@ -88,10 +100,11 @@ def test_kind_properties_degrade_on_upstream(aiida_profile, structure_al):
     props = getattr(kind, "properties", {})
     assert props == {}  # upstream aiida-core 2.7.0 in this env
     assert kind_potential_symbol(kind) == "Al"
+
     # simulate fork behaviour
     class FakeKind:
         symbols = ("X",)
-        properties = {"potential_symbol": "Al"}
+        properties = {"potential_symbol": "Al"}  # noqa: RUF012
 
     assert kind_potential_symbol(FakeKind()) == "Al"
 

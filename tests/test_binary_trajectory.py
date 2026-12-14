@@ -12,7 +12,9 @@ FIXTURE_BIN = os.path.join(
 )
 FIELDS = ["id", "type", "x", "y", "z", "vx", "vy", "vz"]
 
-pytestmark = pytest.mark.skipif(not os.path.exists(FIXTURE_BIN), reason="fixture traj.bin missing")
+pytestmark = pytest.mark.skipif(
+    not os.path.exists(FIXTURE_BIN), reason="fixture traj.bin missing"
+)
 
 
 @pytest.fixture
@@ -55,7 +57,9 @@ def test_chunked_read_equals_full_read(trajectory):
         for col in FIELDS:
             np.testing.assert_array_equal(step["fields"][col], full["fields"][col])
     # iter_step_data
-    for (ts, fields), i in zip(trajectory.iter_step_data(), range(trajectory.number_steps)):
+    for (ts, fields), i in zip(
+        trajectory.iter_step_data(), range(trajectory.number_steps)
+    ):
         assert ts == trajectory.time_steps[i]
         assert set(fields) == set(FIELDS)
 
@@ -66,8 +70,8 @@ def test_get_step_header_and_headers(trajectory):
     assert header["timestep"][0] == 0
     assert header["natoms"][0] == 4
     # npy-savable
-    arr = np.save("/dev/null", header) if False else None
     import io
+
     buf = io.BytesIO()
     np.save(buf, header)
     buf.seek(0)
@@ -89,7 +93,8 @@ def test_out_of_range(trajectory):
 
 
 def test_corrupt_file_raises_cleanly(aiida_profile, tmp_path):
-    data = open(FIXTURE_BIN, "rb").read()
+    with open(FIXTURE_BIN, "rb") as fh:
+        data = fh.read()
     # truncate mid-step
     corrupt = tmp_path / "corrupt.bin"
     corrupt.write_bytes(data[: len(data) // 2])
@@ -109,7 +114,8 @@ def test_garbage_file_raises(aiida_profile, tmp_path):
 
 
 def test_parse_header_bounds():
-    buf = open(FIXTURE_BIN, "rb").read()
+    with open(FIXTURE_BIN, "rb") as fh:
+        buf = fh.read()
     header, nxt = _parse_header(buf, 0)
     assert header["columns"] == "id type x y z vx vy vz"
     assert nxt < len(buf)

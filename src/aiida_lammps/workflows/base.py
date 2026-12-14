@@ -46,7 +46,9 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
     def setup(self):
         """Collect the exposed calc inputs into ``self.ctx.inputs``."""
         super().setup()
-        self.ctx.inputs = AttributeDict(self.exposed_inputs(LammpsBaseCalculation, "lammps"))
+        self.ctx.inputs = AttributeDict(
+            self.exposed_inputs(LammpsBaseCalculation, "lammps")
+        )
 
     def report_error_handled(self, calculation, action):
         self.report(
@@ -127,4 +129,6 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
     def results(self):
         """Expose the outputs of the last calculation."""
         if self.ctx.children:
-            self.out_many(self.exposed_outputs(self.ctx.children[-1], LammpsBaseCalculation))
+            self.out_many(
+                self.exposed_outputs(self.ctx.children[-1], LammpsBaseCalculation)
+            )

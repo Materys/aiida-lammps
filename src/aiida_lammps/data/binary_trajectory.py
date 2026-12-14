@@ -23,13 +23,14 @@ All offsets are bounds-checked against the file size (untrusted output).
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import os
 import struct
-from typing import Any, BinaryIO, Iterator, Union
+from typing import Any, BinaryIO
 
-import numpy as np
 from aiida import orm
 from aiida.common.exceptions import ValidationError
+import numpy as np
 
 MAGIC_STRINGS = ("DUMPATOM", "DUMPCUSTOM", "DUMPGRID")
 ENDIAN_LITTLE = 0x0001
@@ -103,7 +104,9 @@ class _Reader:
 
     def f64_array(self, n: int) -> np.ndarray:
         self._need(8 * n)
-        arr = np.frombuffer(self.buf, dtype=np.dtype(self.fmt + "f8"), count=n, offset=self.pos)
+        arr = np.frombuffer(
+            self.buf, dtype=np.dtype(self.fmt + "f8"), count=n, offset=self.pos
+        )
         self.pos += 8 * n
         return arr.copy()
 
@@ -118,10 +121,14 @@ def _parse_header(buf: bytes, offset: int) -> tuple[dict[str, Any], int]:
     if marker < 0:
         magic_len = -marker
         if magic_len <= 0 or magic_len > 64:
-            raise ValidationError(f"Invalid binary dump magic length {magic_len} at offset {offset}")
+            raise ValidationError(
+                f"Invalid binary dump magic length {magic_len} at offset {offset}"
+            )
         magic = r.raw(magic_len).decode("ascii", errors="replace")
         if magic not in MAGIC_STRINGS:
-            raise ValidationError(f"Unknown binary dump magic {magic!r} at offset {offset}")
+            raise ValidationError(
+                f"Unknown binary dump magic {magic!r} at offset {offset}"
+            )
         endian = r.i32()
         if endian not in (ENDIAN_LITTLE, ENDIAN_BIG):
             raise ValidationError(f"Invalid endian flag {endian:#x} at offset {offset}")
@@ -156,7 +163,9 @@ def _parse_header(buf: bytes, offset: int) -> tuple[dict[str, Any], int]:
             time = r.f64()
         len_cols = r.i32()
         if len_cols < 0 or len_cols > 1_000_000:
-            raise ValidationError(f"Invalid columns length {len_cols} at offset {offset}")
+            raise ValidationError(
+                f"Invalid columns length {len_cols} at offset {offset}"
+            )
         columns = r.raw(len_cols).decode("utf8", errors="replace")
     nchunk = r.i32()
     if nchunk < 0 or nchunk > 1_000_000_000:
@@ -242,7 +251,7 @@ class LammpsBinaryTrajectory(orm.SinglefileData):
 
     def __init__(
         self,
-        fileobj: Union[str, os.PathLike, BinaryIO, None] = None,
+        fileobj: str | os.PathLike | BinaryIO | None = None,
         field_names: list[str] | None = None,
         aliases: dict[str, list[str]] | None = None,
         **kwargs,
@@ -251,7 +260,9 @@ class LammpsBinaryTrajectory(orm.SinglefileData):
         self._indexed = False
         if fileobj is not None:
             self._build_index()
-            self.base.attributes.set("field_names", list(field_names or self._columns_from_header()))
+            self.base.attributes.set(
+                "field_names", list(field_names or self._columns_from_header())
+            )
             self.base.attributes.set("aliases", dict(aliases or {}))
 
     # ------------------------------------------------------------------ index
@@ -354,7 +365,9 @@ class LammpsBinaryTrajectory(orm.SinglefileData):
     def get_headers(self) -> np.ndarray:
         """All step headers as a structured ndarray."""
         self._check_indexed()
-        return np.concatenate([self.get_step_header(i) for i in range(self.number_steps)])
+        return np.concatenate(
+            [self.get_step_header(i) for i in range(self.number_steps)]
+        )
 
     def get_step(self, i: int) -> dict[str, Any]:
         """Full step ``i``: ``{timestep, natoms, cell, pbc, fields}``."""
