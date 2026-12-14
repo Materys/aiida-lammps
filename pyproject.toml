@@ -16,20 +16,23 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Chemistry",
     "Topic :: Scientific/Engineering :: Physics",
     "Framework :: AiiDA",
 ]
 keywords = ["aiida", "workflows", "lammps"]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = [
-    "aiida-core[atomic_tools]~=2.3",
+    # v2 targets the Materys aiida-core fork (adds `Kind.properties` on StructureData kinds).
+    # Locally this is installed editable from ~/Projects/aiida/aiida-core (branch `rebase-20261019`);
+    # the pin below records the exact commit. The plugin degrades gracefully on upstream aiida-core 2.7.x.
+    "aiida-core[atomic_tools] @ git+https://github.com/rikigigi/aiida-core@da606c11a67b4033b51c0102323e701789a5f2b8",
     "importlib_resources",
-    "jsonschema~=3.2.0",
+    "jsonschema>=4.18",
     "numpy",
     "packaging",
     "python-dateutil",
@@ -67,15 +70,14 @@ pre-commit = ['pre-commit~=4.0']
 
 [project.entry-points."aiida.calculations"]
 "lammps.base" = "aiida_lammps.calculations.base:LammpsBaseCalculation"
-"lammps.raw" = "aiida_lammps.calculations.raw:LammpsRawCalculation"
 
 [project.entry-points."aiida.parsers"]
 "lammps.base" = "aiida_lammps.parsers.base:LammpsBaseParser"
-"lammps.raw" = "aiida_lammps.parsers.raw:LammpsRawParser"
 
 [project.entry-points."aiida.data"]
 "lammps.potential" = "aiida_lammps.data.potential:LammpsPotentialData"
 "lammps.trajectory" = "aiida_lammps.data.trajectory:LammpsTrajectory"
+"lammps.binary_trajectory" = "aiida_lammps.data.binary_trajectory:LammpsBinaryTrajectory"
 
 [project.entry-points."aiida.workflows"]
 "lammps.base" = "aiida_lammps.workflows.base:LammpsBaseWorkChain"
