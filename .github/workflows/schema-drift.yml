@@ -1,0 +1,59 @@
+name: Schema drift & potcheck
+
+# Re-scrapes the bundled LAMMPS command schema from the pinned LAMMPS release
+# and fails if it drifts from the bundled JSON; also builds and tests the
+# potcheck scanner crate (native + wasm).
+
+on:
+  push:
+    branches: [master, aiida-lammps-v2]
+  pull_request:
+
+jobs:
+
+  schema-drift:
+    name: LAMMPS schema drift check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - name: Set up Python
+        uses: actions/setup-python@v5.3.0
+        with:
+          python-version: "3.12"
+      - name: Clone pinned LAMMPS release
+        run: |
+          git clone --depth 1 https://github.com/lammps/lammps.git /tmp/lammps
+          git -C /tmp/lammps fetch --depth 1 origin e6dfbdf57ff6e320d50da6c8da4c0c97a7a9a5db
+          git -C /tmp/lammps checkout e6dfbdf57ff6e320d50da6c8da4c0c97a7a9a5db
+      - name: Re-scrape schema and diff against bundled schema
+        run: |
+          python tools/scrape_lammps_schema.py --lammps-src /tmp/lammps --release 13Nov2026 --output /tmp/rescraped.json
+          # ignore the generated_at timestamp when diffing
+          python - <<'EOF'
+          import json, sys
+          bundled = json.load(open('src/aiida_lammps/validation/schemas/lammps-13Nov2026.json'))
+          fresh = json.load(open('/tmp/rescraped.json'))
+          bundled.pop('generated_at', None); fresh.pop('generated_at', None)
+          if bundled != fresh:
+              print('Bundled LAMMPS schema is out of sync with the pinned release; re-run tools/scrape_lammps_schema.py and commit the result.')
+              sys.exit(1)
+          EOF
+
+  potcheck:
+    name: potcheck scanner (native + wasm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Native tests
+        run: cargo test --manifest-path tools/potcheck/Cargo.toml
+      - name: Build native binary
+        run: cargo build --release --manifest-path tools/potcheck/Cargo.toml
+      - name: Build wasm
+        run: cargo build --release --target wasm32-unknown-unknown --manifest-path tools/potcheck/Cargo.toml
+      - name: Wasm smoke test under Node
+        run: |
+          node tools/potcheck/wasm_harness.mjs tests/potcheck/fixtures/benign.pkl tools/potcheck/target/wasm32-unknown-unknown/release/potcheck.wasm
