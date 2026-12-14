@@ -209,13 +209,15 @@ def parse_lammps_data_file(content: str, input_structure: "orm.StructureData") -
             kind_order.append(site.kind_name)
 
     # reuse the input Kind objects (incl. `properties` on the aiida-core fork)
+    kind_by_name = {kind.name: kind for kind in input_structure.kinds}
     structure = orm.StructureData(cell=cell)
     for kind in input_structure.kinds:
         structure.append_kind(kind)
     for type_id, coords in atoms:
         if not 1 <= type_id <= len(kind_order):
             raise ValueError(f"Atom type id {type_id} out of range (1..{len(kind_order)}) in data file")
-        structure.append_atom(position=coords, name=kind_order[type_id - 1])
+        kind = kind_by_name[kind_order[type_id - 1]]
+        structure.append_atom(position=coords, kind=kind)
     return structure
 
 
