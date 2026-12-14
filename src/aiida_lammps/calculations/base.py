@@ -224,6 +224,10 @@ class LammpsBaseCalculation(CalcJob):
             return f"Invalid 'schema_version', should be a string but got: {settings['schema_version']}"
         if "dump_every" in settings and not isinstance(settings["dump_every"], int):
             return f"Invalid 'dump_every', should be an int but got: {settings['dump_every']}"
+        if "preflight_run0" in settings and not isinstance(
+            settings["preflight_run0"], bool
+        ):
+            return f"Invalid 'preflight_run0', should be a bool but got: {settings['preflight_run0']}"
         return None
 
     @classmethod
@@ -342,6 +346,9 @@ class LammpsBaseCalculation(CalcJob):
         commands = ensure_read_data(commands, STRUCTURE_FILENAME)
         dump_every = settings.get("dump_every", 100)
         commands = ensure_default_dump(commands, dump_every=dump_every)
+        # optional 1-atom pre-flight run (off by default)
+        if settings.get("preflight_run0", False):
+            commands.append({"command": "run", "args": ["0"]})
 
         # write structure file
         structure_content, _ = generate_lammps_structure(
