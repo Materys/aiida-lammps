@@ -1,0 +1,17 @@
+import { readFileSync } from 'node:fs';
+const file = process.argv[2];
+const wasmPath = process.argv[4] ?? 'target/wasm32-unknown-unknown/release/potcheck.wasm';
+const bytes = readFileSync(file);
+const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), {});
+const { potcheck_alloc, potcheck_scan, potcheck_free, memory } = instance.exports;
+const lenPtr = potcheck_alloc(8);
+const inPtr = potcheck_alloc(bytes.length);
+new Uint8Array(memory.buffer, inPtr, bytes.length).set(bytes);
+const outPtr = potcheck_scan(inPtr, bytes.length, lenPtr, lenPtr + 4);
+const outLen = new Uint32Array(memory.buffer, lenPtr, 1)[0];
+const outCap = new Uint32Array(memory.buffer, lenPtr + 4, 1)[0];
+const report = new TextDecoder().decode(new Uint8Array(memory.buffer, outPtr, outLen));
+potcheck_free(outPtr, outLen, outCap);
+potcheck_free(inPtr, bytes.length, bytes.length);
+potcheck_free(lenPtr, 8, 8);
+console.log(report);

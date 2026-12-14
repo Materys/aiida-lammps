@@ -54,6 +54,9 @@ jobs:
         run: cargo build --release --manifest-path tools/potcheck/Cargo.toml
       - name: Build wasm
         run: cargo build --release --target wasm32-unknown-unknown --manifest-path tools/potcheck/Cargo.toml
+      - name: Generate fixtures
+        run: python tools/potcheck/tests/make_fixtures.py
       - name: Wasm smoke test under Node
         run: |
-          node tools/potcheck/wasm_harness.mjs tests/potcheck/fixtures/benign.pkl tools/potcheck/target/wasm32-unknown-unknown/release/potcheck.wasm
+          node tools/potcheck/wasm_harness.mjs tools/potcheck/tests/fixtures/benign.pkl tools/potcheck/target/wasm32-unknown-unknown/release/potcheck.wasm
+          node tools/potcheck/wasm_harness.mjs tools/potcheck/tests/fixtures/malicious_posix_system.pkl tools/potcheck/target/wasm32-unknown-unknown/release/potcheck.wasm | grep -q '"verdict":"deny"'
