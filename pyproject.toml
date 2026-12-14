@@ -106,20 +106,24 @@ force-sort-within-sections = true
 [tool.tox]
 legacy_tox_ini = """
 [tox]
-envlist = pre-commit,{3.9,3.10,3.11}-aiida_lammps
+envlist = pre-commit,{3.10,3.11,3.12,3.13}-aiida_lammps
 requires = virtualenv >= 20
 isolated_build = True
 
 [testenv]
-setenv = AIIDA_PATH={toxworkdir}/.aiida
+setenv =
+    AIIDA_PATH={toxworkdir}/.aiida
+    # default: the pinned aiida-core fork; CI overrides with e.g. aiida-core==2.7.0 for the degrade job
+    AIIDA_CORE_SPEC={env:AIIDA_CORE_SPEC:aiida-core[atomic_tools] @ git+https://github.com/rikigigi/aiida-core@da606c11a67b4033b51c0102323e701789a5f2b8}
 allowlist_externals =
                     mkdir
                     rm
 commands =
 	 mkdir -p {toxworkdir}/.aiida
+	 pip install --no-deps -e {toxinidir}
+	 pip install {env:AIIDA_CORE_SPEC} pytest pgtest "numpy" "jsonschema>=4.18" "packaging" "python-dateutil" "importlib_resources" pytest-timeout
 	 pytest --lammps-exec lmp_serial {posargs}
 	 rm -r {toxworkdir}/.aiida
-extras = tests
 
 [testenv:pre-commit]
 allowlist_externals = bash

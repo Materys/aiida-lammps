@@ -131,4 +131,7 @@ def parse_outputfile(
 def _calculate_energy_tolerance(line: str) -> float:
     """Determine the energy tolerance found in the minimization step"""
     energy = [float(entry) for entry in line.split()]
+    if energy[-1] == 0.0:
+        # zero final energy: relative difference is undefined; 0.0 means converged
+        return 0.0 if energy[-2] == 0.0 else float("inf")
     return (energy[-1] - energy[-2]) / energy[-1]

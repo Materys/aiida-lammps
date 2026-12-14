@@ -1,5 +1,20 @@
 # Changelog
 
+## v2.0.0 (unreleased) — BREAKING
+
+- `lammps.base` is now a schema-driven, single-run generator: the input is an ordered command list (`parameters.commands`, list of `{command, args}`) validated against a versioned bundled JSON schema (one per pinned LAMMPS release, selected via `settings.schema_version`).
+- `lammps.raw` is **evicted**; the v1 block-dict `parameters` input and the `metadata.options.*_filename` inputs are **dropped**.
+- Hard denylist of dangerous LAMMPS commands/styles (shell, python, plugin load, mdi, imd/ipi, geturl, kim, dump movie/molfile, pair_style runner, variable getenv/file/atomfile), opt-out per run via `allow_unsafe_commands` (default False).
+- CWE-78 mitigation: all filename args sanitized against the `.gz` popen injection; `-mdi`/`-in`/`-pk` filtered from `additional_cmdline_params`.
+- ML potential files are scanned at upload and re-scanned at calc time by the scan-only `potcheck` Rust scanner (native + wasm); MLIP files / `pair_style mliap unified` additionally require `allow_unsafe_potentials` (default False); a `deny` verdict is absolute.
+- `LammpsPotentialData` now carries only `pair_style`, `species`, `model_family`, `scan_verdict`.
+- New `LammpsBinaryTrajectory` data type (`lammps.binary_trajectory`): raw binary dump with chunked random access; binary is the default trajectory, legacy zip only for explicit non-`.bin` dumps.
+- `lammps.relax` / `lammps.md` remade flat on top of `lammps.base` (additive `lammps.commands`).
+- Restarts auto-rewrite the command list (`read_data` -> `read_restart`, `reset_timestep`); v1-inherited exit codes (309/400/401/402) kept; mid-script failure attaches partial results.
+- Dependency pin: aiida-core fork `rikigigi/aiida-core @ da606c11a` (`Kind.properties`); degrades gracefully on upstream aiida-core 2.7.x. Python >= 3.10.
+- See `docs/source/topics/migration_v2.md` for the v1 -> v2 migration guide.
+
+
 - Fixing an issue in the documentation caused by the fact that the molecular dynamics module file was called md, causing a confusion on whether it was the file extension of the actual file name. Changes the name of the file `src/aiida_lammps/workflows/md.py` for `src/aiida_lammps/workflows/molecular_dynamics.py`
 
 ## v1.0.2 2024-04-26

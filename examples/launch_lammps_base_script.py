@@ -1,104 +1,73 @@
-"""Run a LAMMPS calculation from a pre-defined complete input script.
+"""v2 example: run ``lammps.base`` with an ordered, schema-validated command list.
 
-The example input script is taken from https://www.lammps.org/inputs/in.lj.txt and is the first example script for the
-official benchmarks of LAMMPS. It is a simple NVE simulation of a Lennard-Jones liquid. When passing a complete input
-script for the ``script`` input of the ``LammpsBaseCalculation``, other inputs, such as ``structure`` and ``potential``
-no longer have to be specified.
+Replaces the v1 ``lammps.raw`` script example: the input script is now a
+command list (``{command, args}`` dicts) validated against the bundled schema
+of the pinned LAMMPS release.
 """
 
 import io
-import textwrap
 
 from aiida import orm
-from aiida.common import AttributeDict
 from aiida.engine import run_get_node
 from aiida.plugins import CalculationFactory
 
+from aiida_lammps.data.potential import LammpsPotentialData
 
-def main(
-    script: orm.SinglefileData,
-    options: AttributeDict,
-    code: orm.Code,
-) -> orm.Node:
-    """Submission of the calculation.
 
-    :param script: complete input script to be used in the calculation
-    :type script: orm.SinglefileData
-    :param options: options to control the submission parameters
-    :type options: AttributeDict
-    :param code: code describing the ``LAMMPS`` calculation
-    :type code: orm.Code
-    :return: node containing the ``LAMMPS`` calculation
-    :rtype: orm.Node
-    """
+def generate_structure() -> orm.StructureData:
+    """BCC iron, 2 atoms."""
+    cell = [
+        [2.848116, 0.0, 0.0],
+        [0.0, 2.848116, 0.0],
+        [0.0, 0.0, 2.848116],
+    ]
+    structure = orm.StructureData(cell=cell)
+    structure.append_atom(position=(0.0, 0.0, 0.0), symbols="Fe", name="Fe1")
+    structure.append_atom(position=(1.424058, 1.424058, 1.424058), symbols="Fe", name="Fe2")
+    return structure
+
+
+def main(code: orm.Code) -> orm.CalcJobNode:
+    """Run a Lennard-Jones NVE melt via the v2 command-list interface."""
+    structure = generate_structure()
+    # v2: the factory scans the potential file (potcheck) at creation
+    potential = LammpsPotentialData.from_file(
+        io.BytesIO(b"# lj potential for Fe\nspecies: Fe\n"),
+        pair_style="lj/cut",
+        species=["Fe"],
+        filename="lj_fe.txt",
+    )
+
+    commands = [
+        {"command": "units", "args": ["lj"]},
+        {"command": "atom_style", "args": ["atomic"]},
+        {"command": "boundary", "args": ["p", "p", "p"]},
+        # read_data is auto-inserted here (after the setup prefix)
+        {"command": "mass", "args": ["1", "1.0"]},
+        {"command": "pair_style", "args": ["lj/cut", "2.5"]},
+        {"command": "pair_coeff", "args": ["*", "*", "1.0", "1.0", "2.5"]},
+        {"command": "velocity", "args": ["all", "create", "1.44", "87287", "loop", "geom"]},
+        {"command": "fix", "args": ["1", "all", "nve"]},
+        {"command": "dump", "args": ["d1", "all", "custom", "10", "traj.bin", "id", "type", "x", "y", "z"]},
+        {"command": "run", "args": ["100"]},
+    ]
+
     calculation = CalculationFactory("lammps.base")
-
-    builder = calculation.get_builder()
-    builder.code = code
-    builder.script = script
-    builder.metadata.options = options
-
-    _, node = run_get_node(calculation, **builder)
-
+    _, node = run_get_node(
+        calculation,
+        code=code,
+        structure=structure,
+        potential=potential,
+        parameters=orm.Dict({"commands": commands}),
+        # optional: pick the schema of your LAMMPS build explicitly
+        # settings=orm.Dict({"schema_version": "lammps-13Nov2026"}),
+        metadata={"options": {"resources": {"num_machines": 1, "tot_num_mpiprocs": 2}}},
+    )
     return node
 
 
 if __name__ == "__main__":
-    # Get the lammps code defined in AiiDA database
-    CODE = orm.load_code("lammps-23.06.2022@localhost")
-    # Define the parameters for the resources requested for the calculation
-    OPTIONS = AttributeDict()
-    OPTIONS.resources = AttributeDict()
-    # Total number of machines used
-    OPTIONS.resources.num_machines = 1
-    # Total number of mpi processes
-    OPTIONS.resources.tot_num_mpiprocs = 2
-
-    # Define the complete input script that should be run
-    SCRIPT = orm.SinglefileData(
-        io.StringIO(
-            textwrap.dedent(
-                """
-                # 3d Lennard-Jones melt
-
-                variable      x index 1
-                variable      y index 1
-                variable      z index 1
-
-                variable      xx equal 20*$x
-                variable      yy equal 20*$y
-                variable      zz equal 20*$z
-
-                units         lj
-                atom_style    atomic
-
-                lattice       fcc 0.8442
-                region        box block 0 ${xx} 0 ${yy} 0 ${zz}
-                create_box    1 box
-                create_atoms  1 box
-                mass          1 1.0
-
-                velocity      all create 1.44 87287 loop geom
-
-                pair_style    lj/cut 2.5
-                pair_coeff    1 1 1.0 1.0 2.5
-
-                neighbor      0.3 bin
-                neigh_modify  delay 0 every 20 check no
-
-                fix           1 all nve
-
-                run           100
-                """
-            )
-        )
-    )
-
-    # Run the aiida-lammps calculation
-    submission_node = main(
-        script=SCRIPT,
-        options=OPTIONS,
-        code=CODE,
-    )
-
+    CODE = orm.load_code("lammps@localhost")
+    submission_node = main(code=CODE)
     print(f"Calculation node: {submission_node}")
+    print(f"Trajectory steps: {submission_node.outputs.trajectory.number_steps}")

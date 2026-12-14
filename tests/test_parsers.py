@@ -103,6 +103,47 @@ def test_parse_minimize_not_converged_402(aiida_profile, aiida_localhost):
     assert result.status == 402
 
 
+def test_write_data_structure_reuses_kinds_with_properties(aiida_profile, aiida_localhost):
+    """write_data output must reuse the input Kind objects (incl. properties on the fork)."""
+    from aiida_lammps.parsers.utils import parse_lammps_data_file
+
+    # build an input structure whose kind carries properties (fork) or not (upstream)
+    structure = orm.StructureData(cell=[[4.05, 0, 0], [0, 4.05, 0], [0, 0, 4.05]])
+    try:
+        kind = orm.Kind(symbols="Al", name="Al", properties={"potential_symbol": "Al"})
+    except (TypeError, ValueError):
+        # upstream aiida-core 2.7.x has no Kind.properties
+        kind = orm.Kind(symbols="Al", name="Al")
+    structure.append_kind(kind)
+    structure.append_atom(position=[0, 0, 0], kind=kind)
+    structure.store()
+
+    data_file = """# final structure
+
+1 atoms
+1 atom types
+
+0.0 4.05 xlo xhi
+0.0 4.05 ylo yhi
+0.0 4.05 zlo zhi
+
+Masses
+
+1 26.9815385
+
+Atoms
+
+1 1 0.1 0.2 0.3
+"""
+    out = parse_lammps_data_file(data_file, structure)
+    assert len(out.sites) == 1
+    out_kind = out.kinds[0]
+    assert out_kind.name == "Al"
+    # properties survive on the fork; on upstream they are simply absent
+    assert getattr(out_kind, "properties", {}) == getattr(kind, "properties", {})
+    assert list(out.sites[0].position) == [0.1, 0.2, 0.3]
+
+
 def test_parse_missing_output_304(aiida_profile, aiida_localhost):
     node = orm.CalcJobNode(computer=aiida_localhost, process_type="aiida.calculations:lammps.base")
     node.set_option("scheduler_stdout", "_scheduler-stdout.txt")

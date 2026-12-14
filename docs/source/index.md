@@ -19,6 +19,7 @@ tutorials/index
 topics/data/index
 topics/calculations/index
 topics/workflows/index
+topics/migration_v2
 ```
 
 ```{toctree}
