@@ -7,7 +7,7 @@ code to the v2 interface.
 
 | v1 | v2 |
 |---|---|
-| `lammps.raw` calculation (raw input script) | **evicted** — use `lammps.base` with a command list |
+| `lammps.raw` calculation (raw input script) | still available, but **gated**: the script is denylist-scanned and filename-sanitized, `files` are potcheck-scanned — use `lammps.base` with a command list for full schema validation |
 | block-dict `parameters` (`md`/`minimize` namelists) | ordered `commands` list of `{command, args}` validated against a versioned schema |
 | `metadata.options.*_filename` inputs | **dropped** — fixed filenames (`input.in`, `structure.dat`, `potential.dat`, `lammps.out`, `log.lammps`) |
 | text-dump trajectory zip only | binary trajectory (`.bin`) by default with random access; legacy zip only for explicit non-`.bin` dumps |
@@ -41,6 +41,19 @@ commands = [
 ]
 calc = CalculationFactory("lammps.base")
 inputs = {"parameters": orm.Dict({"commands": commands}), ...}
+```
+
+If you really need the verbatim script (exotic or new commands outside the
+schema), `lammps.raw` is still there as a gated escape hatch — same `script` /
+`files` / `filenames` inputs as v1, but the script is scanned line-by-line
+against the denylist (opt-out: `allow_unsafe_commands=True`), every `files`
+entry is potcheck-scanned (`deny` is absolute; MLIP needs
+`allow_unsafe_potentials=True`), and filenames / extra cmdline params are
+sanitized/filtered as in `lammps.base`:
+
+```python
+calc = CalculationFactory("lammps.raw")
+run_get_node(calc, code=code, script=script_node, files={"structure": structure_file}, ...)
 ```
 
 The command list is validated against the bundled schema of your LAMMPS

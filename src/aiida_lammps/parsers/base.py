@@ -29,12 +29,13 @@ import numpy as np
 from aiida_lammps.data.binary_trajectory import LammpsBinaryTrajectory
 from aiida_lammps.data.trajectory import LammpsTrajectory
 from aiida_lammps.parsers.parse_raw import parse_outputfile
-from aiida_lammps.parsers.utils import parse_lammps_data_file
+from aiida_lammps.parsers.utils import parse_lammps_data_file, script_to_commands
 from aiida_lammps.validation.renderer import primary_dump
 
 OUTPUT_FILENAME = "lammps.out"
 LOG_FILENAME = "log.lammps"
 RESTART_FILENAME = "lammps.restart"
+INPUT_FILENAME = "input.in"
 
 
 class LammpsBaseParser(Parser):
@@ -114,7 +115,11 @@ class LammpsBaseParser(Parser):
             content = self.node.outputs.retrieved.base.repository.get_object_content(
                 write_data_names[-1]
             )
-            structure = parse_lammps_data_file(content, self.node.inputs.structure)
+            # raw calculations have no structure input: placeholder kinds are used
+            ref_structure = (
+                self.node.inputs.structure if "structure" in self.node.inputs else None
+            )
+            structure = parse_lammps_data_file(content, ref_structure)
             self.out("structure", structure)
 
         # expose results (always, even on mid-script failure -> partial results)
@@ -152,6 +157,20 @@ class LammpsBaseParser(Parser):
     def _input_commands(self) -> list[dict[str, Any]]:
         if "parameters" in self.node.inputs:
             return self.node.inputs.parameters.get_dict().get("commands", [])
+        if "script" in self.node.inputs:
+            # lammps.raw: derive the command list from the retrieved input.in
+            # (the raw calc adds it to the retrieve list)
+            try:
+                content = (
+                    self.node.outputs.retrieved.base.repository.get_object_content(
+                        INPUT_FILENAME
+                    )
+                )
+            except (exceptions.NotExistent, KeyError, OSError):
+                return []
+            if isinstance(content, bytes):
+                content = content.decode("utf-8", errors="replace")
+            return script_to_commands(content)
         return []
 
     def _parse_trajectory(

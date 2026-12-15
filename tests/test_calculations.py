@@ -186,12 +186,12 @@ def test_species_mismatch_rejected(
         _make_process(lammps_code, structure_al, bad_potential, base_commands)
 
 
-def test_entry_point_evicted_raw():
+def test_entry_points_base_and_raw():
     from aiida.plugins import CalculationFactory
 
     assert CalculationFactory("lammps.base")
-    with pytest.raises(Exception):  # noqa: B017 - entry point must not exist
-        CalculationFactory("lammps.raw")
+    # lammps.raw is back as a gated escape hatch (LLV2-13), not evicted
+    assert CalculationFactory("lammps.raw")
 
 
 @pytest.mark.lammps_call
