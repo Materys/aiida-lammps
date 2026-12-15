@@ -32,6 +32,7 @@ from aiida_lammps.data.potential import (
 from aiida_lammps.parsers.utils import generate_lammps_structure
 from aiida_lammps.validation.presets import (
     augment_commands,
+    field_default_context,
     resolve_system,
     validate_preset_inputs,
 )
@@ -358,6 +359,8 @@ class LammpsBaseCalculation(CalcJob):
             context.update(_system_context_fields(system))
         try:
             preset = resolve_system(system) if system is not None else None
+            if preset is not None:
+                context.update(field_default_context(preset, system))
             commands = parameters.get("commands")
             if preset is not None:
                 commands = augment_commands(commands, preset, context)
@@ -416,7 +419,7 @@ class LammpsBaseCalculation(CalcJob):
         preset = resolve_system(system) if system is not None else None
         commands = parameters.get("commands")
         if preset is not None:
-            commands = augment_commands(commands, preset, self._preset_context())
+            commands = augment_commands(commands, preset, self._preset_context(preset))
         schema_version = resolve_schema_version(parameters, settings)
         schema = load_schema(schema_version)
         commands = validate_command_list(
@@ -427,7 +430,7 @@ class LammpsBaseCalculation(CalcJob):
         )
         return schema_version, commands
 
-    def _preset_context(self) -> dict[str, Any]:
+    def _preset_context(self, preset=None) -> dict[str, Any]:
         """Runtime values for ``{placeholder}`` tokens in preset command injections."""
         context = {
             "structure_filename": STRUCTURE_FILENAME,
@@ -438,7 +441,10 @@ class LammpsBaseCalculation(CalcJob):
             else [],
         }
         if "system" in self.inputs:
-            context.update(_system_context_fields(self.inputs.system.get_dict()))
+            system = self.inputs.system.get_dict()
+            context.update(_system_context_fields(system))
+            if preset is not None:
+                context.update(field_default_context(preset, system))
         return context
 
     def _atom_style(self, commands: list[dict[str, Any]]) -> str:

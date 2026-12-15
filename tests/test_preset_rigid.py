@@ -449,3 +449,17 @@ def test_user_fix_command_conflicts_with_injection(aiida_profile, lammps_code):
             commands,
             system=RIGID_SYSTEM,
         )
+
+
+def test_constraints_omitted_defaults_to_all(aiida_profile, lammps_code):
+    """Omitting the 'constraints' system field falls back to the preset default ['all']."""
+    process = _make_process(
+        lammps_code,
+        _structure_two_molecules(),
+        _potential_h(),
+        RIGID_COMMANDS,
+        system={"preset": "rigid/CG"},
+    )
+    folder, _calcinfo = _prepare(process)
+    input_in = _read(folder, "input.in")
+    assert "fix aiida_rigid all rigid molecule" in input_in

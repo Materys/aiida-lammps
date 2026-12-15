@@ -643,3 +643,41 @@ def test_system_fields_become_context_keys():
         {"preset": "rigid", "constraints": ["all"], "n": 2, "skip": {"x": 1}}
     )
     assert ctx == {"system_constraints": ["all"], "system_n": 2}
+
+
+def test_field_defaults_fill_omitted_system_fields():
+    from aiida_lammps.validation.presets import field_default_context
+
+    preset = _preset(
+        optional_fields=["constraints"],
+        field_defaults={"constraints": ["all"]},
+        command_injections=[
+            {
+                "command": "fix",
+                "args": ["r", "{system_constraints}", "rigid", "molecule"],
+            }
+        ],
+    )
+    # omitted field -> default used
+    out = augment_commands(
+        [], preset, {**field_default_context(preset, {"preset": "testpreset"})}
+    )
+    assert out[0]["args"] == ["r", "all", "rigid", "molecule"]
+    # explicit field wins over the default
+    ctx = {"system_constraints": ["solvent"]}
+    ctx.update(
+        field_default_context(
+            preset, {"preset": "testpreset", "constraints": ["solvent"]}
+        )
+    )
+    out = augment_commands([], preset, ctx)
+    assert out[0]["args"] == ["r", "solvent", "rigid", "molecule"]
+
+
+def test_bundled_rigid_preset_defaults_constraints():
+    preset = get_preset("rigid/CG")
+    assert preset.field_defaults == {"constraints": ["all"]}
+    from aiida_lammps.validation.presets import field_default_context
+
+    ctx = field_default_context(preset, {"preset": "rigid/CG"})
+    assert ctx == {"system_constraints": ["all"]}
