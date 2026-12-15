@@ -67,6 +67,19 @@ def test_unknown_pair_style_rejected():
         validate_command_list([_cmd("pair_style", "not_a_style", "1.0")], SCHEMA)
 
 
+def test_npair_styles_not_accepted_as_pair_styles():
+    """Regression: the scraper macro regex must not match NPairStyle( as PairStyle(.
+
+    Neighbor-list styles (half/..., full/..., skip, copy, trim) are not valid
+    pair_style arguments and must be rejected.
+    """
+    for bad in ("skip", "copy", "trim", "half/bin/newton", "full/nsq"):
+        with pytest.raises(InputValidationError, match="unknown pair_style style"):
+            validate_command_list([_cmd("pair_style", bad, "1.0")], SCHEMA)
+    # real pair styles still accepted
+    validate_command_list([_cmd("pair_style", "lj/cut", "2.5")], SCHEMA)
+
+
 def test_schema_version_precedence_and_unknown():
     params = {"schema_version": "13Nov2026", "commands": [_cmd("units", "metal")]}
     version, _commands = validate_parameters(params, settings={})

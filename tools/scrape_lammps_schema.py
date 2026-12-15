@@ -81,7 +81,9 @@ STYLE_COMMANDS = {
 }
 
 DOC_ENTRY_RE = re.compile(r":doc:`([^`<]+?)\s*<([^>]+)>`")
-STYLE_MACRO_RE_TMPL = r"{macro}\(\s*([^,)]+)\s*,"
+# \b is required: without it "PairStyle(" also matches "NPairStyle("
+# (neighbor-list styles), polluting the pair_style family with half/full/skip/...
+STYLE_MACRO_RE_TMPL = r"\b{macro}\(\s*([^,)]+)\s*,"
 SYNTAX_BLOCK_RE = re.compile(
     r"^Syntax\s*\n[-\"']+\s*\n\n\.\. code-block:: LAMMPS\n\n((?:   .*\n|\n)+)",
     re.MULTILINE,
