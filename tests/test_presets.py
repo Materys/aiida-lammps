@@ -626,7 +626,7 @@ def test_augment_commands_context_placeholders():
 
 def test_validate_hook_dotted_path_resolved():
     preset = SystemPreset.from_spec(
-        "dotted", {"name": "dotted", "validate": "tests.test_presets:_hook_ok"}
+        "dotted", {"name": "dotted", "validate": "tests.test_presets._hook_ok"}
     )
     assert callable(preset.validate_hook)
     validate_preset_inputs(preset, None)
