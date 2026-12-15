@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import importlib
 import importlib.metadata
 import json
 from pathlib import Path
@@ -157,9 +158,20 @@ class SystemPreset:
             injections.append(CommandInjection(inj["command"], tuple(args)))
 
         validate_hook = spec.get("validate")
+        if isinstance(validate_hook, str):
+            # bundled JSON presets reference the hook by dotted path
+            module_path, _, attr = validate_hook.rpartition(".")
+            try:
+                validate_hook = getattr(importlib.import_module(module_path), attr)
+            except (ImportError, AttributeError) as exc:
+                raise ValidationError(
+                    f"System preset {name!r} ({source}): cannot resolve 'validate' dotted path "
+                    f"{validate_hook!r}: {exc}"
+                ) from exc
         if validate_hook is not None and not callable(validate_hook):
             raise ValidationError(
-                f"System preset {name!r} ({source}): 'validate' must be callable or null, got {validate_hook!r}"
+                f"System preset {name!r} ({source}): 'validate' must be callable, a dotted "
+                f"path string, or null, got {validate_hook!r}"
             )
 
         return cls(

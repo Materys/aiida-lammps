@@ -61,6 +61,21 @@ RESTART_FILENAME = "lammps.restart"
 PARENT_RESTART_FILENAME = "input_lammps.restart"
 
 
+def _system_context_fields(system: dict[str, Any]) -> dict[str, Any]:
+    """Flatten scalar/list ``system`` fields into injection context keys ``system_<field>``."""
+    context: dict[str, Any] = {}
+    for key, value in system.items():
+        if key == "preset":
+            continue
+        if isinstance(value, (str, int, float, bool)):
+            context[f"system_{key}"] = value
+        elif isinstance(value, list) and all(
+            isinstance(v, (str, int, float, bool)) for v in value
+        ):
+            context[f"system_{key}"] = list(value)
+    return context
+
+
 def define_calc_outputs(spec) -> None:
     """Output ports shared by all v2 LAMMPS calculations (base and raw)."""
     spec.output(
@@ -339,6 +354,8 @@ class LammpsBaseCalculation(CalcJob):
             "control_filename": POTENTIAL_CONTROL_FILENAME,
             "species": list(value["potential"].species) if "potential" in value else [],
         }
+        if system is not None:
+            context.update(_system_context_fields(system))
         try:
             preset = resolve_system(system) if system is not None else None
             commands = parameters.get("commands")
@@ -412,7 +429,7 @@ class LammpsBaseCalculation(CalcJob):
 
     def _preset_context(self) -> dict[str, Any]:
         """Runtime values for ``{placeholder}`` tokens in preset command injections."""
-        return {
+        context = {
             "structure_filename": STRUCTURE_FILENAME,
             "potential_filename": POTENTIAL_FILENAME,
             "control_filename": POTENTIAL_CONTROL_FILENAME,
@@ -420,6 +437,9 @@ class LammpsBaseCalculation(CalcJob):
             if "potential" in self.inputs
             else [],
         }
+        if "system" in self.inputs:
+            context.update(_system_context_fields(self.inputs.system.get_dict()))
+        return context
 
     def _atom_style(self, commands: list[dict[str, Any]]) -> str:
         for entry in commands:
