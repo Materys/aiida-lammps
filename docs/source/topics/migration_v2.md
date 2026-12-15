@@ -133,6 +133,13 @@ explicit non-`.bin` dump filename still produces the legacy zip trajectory
 with the same read API shape. Dump column names are stored as node attributes
 (`field_names`, `aliases`).
 
+Every generated file is also a queryable output via dynamic namespaces:
+`trajectories.<dump_id>` (one entry per `dump` command), `structures.<name>`
+(one per `write_data`, parsed to StructureData), `restartfiles.<name>` (one
+per `write_restart`/`restart`). The singular `trajectory` / `structure` /
+`restartfile` outputs are kept for backward compatibility (primary dump /
+last write_data / first restart).
+
 ## 6. Workflows
 
 ```python

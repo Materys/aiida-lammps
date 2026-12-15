@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+import re
 import shlex
 
 from aiida import orm
@@ -310,6 +311,14 @@ def join_keywords(dct, ignore=None) -> str:
             if k not in ignore
         ]
     )
+
+
+def link_key(name: str) -> str:
+    """Sanitize a filename/dump-id into a valid dynamic-output namespace key."""
+    key = re.sub(r"[^0-9A-Za-z_]", "_", name)
+    if not key or key[0].isdigit():
+        key = "f_" + key
+    return key
 
 
 def script_to_commands(text: str) -> list[dict]:

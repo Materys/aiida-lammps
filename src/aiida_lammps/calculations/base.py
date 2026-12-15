@@ -73,13 +73,33 @@ def define_calc_outputs(spec) -> None:
         "restartfile",
         valid_type=orm.SinglefileData,
         required=False,
-        help="Restartfile produced by the run, if any",
+        help="Restartfile produced by the run, if any (first write_restart/restart)",
     )
     spec.output(
         "structure",
         valid_type=orm.StructureData,
         required=False,
-        help="Final structure, if a write_data command is present",
+        help="Final structure, if a write_data command is present (last write_data)",
+    )
+    # dynamic namespaces: one entry per generated file of each kind
+    spec.output_namespace(
+        "trajectories",
+        valid_type=orm.Data,
+        dynamic=True,
+        help="All dump outputs, keyed by dump id: binary .bin -> "
+        "LammpsBinaryTrajectory, text -> LammpsTrajectory",
+    )
+    spec.output_namespace(
+        "structures",
+        valid_type=orm.StructureData,
+        dynamic=True,
+        help="All write_data outputs, keyed by (sanitized) data filename",
+    )
+    spec.output_namespace(
+        "restartfiles",
+        valid_type=orm.SinglefileData,
+        dynamic=True,
+        help="All write_restart/restart outputs, keyed by (sanitized) filename",
     )
 
 

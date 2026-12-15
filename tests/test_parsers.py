@@ -239,3 +239,138 @@ def test_parse_missing_output_304(aiida_profile, aiida_localhost):
     node.store()
     result, _outputs = _run_parser(node)
     assert result.status == 304
+
+
+DATA_FILE = """LAMMPS data file via write_data
+
+4 atoms
+1 atom types
+
+0.0 4.05 xlo xhi
+0.0 4.05 ylo yhi
+0.0 4.05 zlo zhi
+0 0 0 xy xz yz
+
+Masses
+
+1 26.9815385
+
+Atoms # atomic
+
+1 1 0.0 0.0 0.0 0 0 0
+2 1 0.0 2.025 2.025 0 0 0
+3 1 2.025 0.0 2.025 0 0 0
+4 1 2.025 2.025 0.0 0 0 0
+"""
+
+TEXT_DUMP = """ITEM: TIMESTEP
+0
+ITEM: NUMBER OF ATOMS
+4
+ITEM: BOX BOUNDS xy xz yz
+0 4.05
+0 4.05
+0 4.05
+ITEM: ATOMS id type x y z
+1 1 0.0 0.0 0.0
+2 1 0.0 2.025 2.025
+3 1 2.025 0.0 2.025
+4 1 2.025 2.025 0.0
+"""
+
+
+def test_parser_collects_all_generated_files_as_dynamic_outputs(
+    aiida_profile, aiida_localhost, tmp_path
+):
+    """All dumps / write_data / write_restart files become dynamic outputs."""
+    import shutil
+
+    fixture_dir = tmp_path / "retrieved"
+    fixture_dir.mkdir()
+    for fname in os.listdir(os.path.join(FIXTURES, "ok")):
+        shutil.copy(os.path.join(FIXTURES, "ok", fname), fixture_dir / fname)
+    # a second binary dump + a text dump
+    shutil.copy(fixture_dir / "traj.bin", fixture_dir / "traj2.bin")
+    (fixture_dir / "traj.txt").write_text(TEXT_DUMP)
+    # two write_data files + two restart files
+    (fixture_dir / "final1.dat").write_text(DATA_FILE)
+    (fixture_dir / "final2.dat").write_text(DATA_FILE)
+    (fixture_dir / "r1.restart").write_bytes(b"restart-bytes-1")
+    (fixture_dir / "r2.restart").write_bytes(b"restart-bytes-2")
+
+    commands = [
+        {
+            "command": "dump",
+            "args": [
+                "d1",
+                "all",
+                "custom",
+                "5",
+                "traj.bin",
+                "id",
+                "type",
+                "x",
+                "y",
+                "z",
+            ],
+        },
+        {
+            "command": "dump",
+            "args": [
+                "d2",
+                "all",
+                "custom",
+                "10",
+                "traj2.bin",
+                "id",
+                "type",
+                "x",
+                "y",
+                "z",
+            ],
+        },
+        {
+            "command": "dump",
+            "args": [
+                "d3",
+                "all",
+                "custom",
+                "5",
+                "traj.txt",
+                "id",
+                "type",
+                "x",
+                "y",
+                "z",
+            ],
+        },
+        {"command": "write_data", "args": ["final1.dat"]},
+        {"command": "write_data", "args": ["final2.dat"]},
+        {"command": "write_restart", "args": ["r1.restart"]},
+        {"command": "write_restart", "args": ["r2.restart"]},
+        {"command": "run", "args": ["20"]},
+    ]
+    node = _make_calc_node(aiida_profile, aiida_localhost, str(fixture_dir), commands)
+    result, outputs = _run_parser(node)
+    assert result is None or getattr(result, "status", 0) == 0
+
+    # dynamic namespaces: every generated file is an output (flat dotted labels)
+    from aiida_lammps.data.trajectory import LammpsTrajectory
+
+    assert isinstance(outputs["trajectories.d1"], LammpsBinaryTrajectory)
+    assert isinstance(outputs["trajectories.d2"], LammpsBinaryTrajectory)
+    assert isinstance(outputs["trajectories.d3"], LammpsTrajectory)
+    assert isinstance(outputs["structures.final1_dat"], orm.StructureData)
+    assert isinstance(outputs["structures.final2_dat"], orm.StructureData)
+    assert len(outputs["structures.final1_dat"].sites) == 4
+    assert len(outputs["structures.final2_dat"].sites) == 4
+    assert isinstance(outputs["restartfiles.r1_restart"], orm.SinglefileData)
+    assert isinstance(outputs["restartfiles.r2_restart"], orm.SinglefileData)
+
+    # singular outputs kept for backward compatibility (primary/last/first)
+    assert "trajectory" in outputs
+    assert isinstance(
+        outputs["trajectory"], LammpsBinaryTrajectory
+    )  # last .bin preferred
+    assert "structure" in outputs  # last write_data
+    assert "restartfile" in outputs  # first restart

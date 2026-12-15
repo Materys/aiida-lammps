@@ -32,6 +32,7 @@ mass 1 1.0
 pair_style lj/cut 2.5
 pair_coeff * * 1.0 1.0
 dump d1 all custom 5 traj.bin id type x y z
+dump d2 all custom 10 traj2.bin id type x y z
 run 20
 write_data final.dat
 """
@@ -208,9 +209,16 @@ def test_raw_end_to_end_with_real_lammps(aiida_profile, lammps_code, structure_a
     )
     assert node.exit_status == 0, node.exit_message
     assert "results" in node.outputs
+    # singular `trajectory` = primary dump (last .bin = d2 here)
     assert "trajectory" in node.outputs
-    assert node.outputs.trajectory.number_steps == 5
-    # write_data final.dat -> structure output (placeholder kinds, raw has no structure input)
+    assert node.outputs.trajectory.number_steps == 3
+    # dynamic namespaces collect ALL generated files, not just the primary dump
+    assert set(node.outputs.trajectories) == {"d1", "d2"}
+    assert node.outputs.trajectories["d1"].number_steps == 5
+    assert node.outputs.trajectories["d2"].number_steps == 3
+    assert set(node.outputs.structures) == {"final_dat"}
+    # singular structure output kept (last write_data; placeholder kinds, raw has
+    # no structure input)
     assert "structure" in node.outputs
     assert len(node.outputs.structure.sites) == 4
     assert np.allclose(np.diag(node.outputs.structure.cell), 4.05)
