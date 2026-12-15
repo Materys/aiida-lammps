@@ -19,3 +19,13 @@ Status: resolved
 ## Resolution
 
 LammpsPotentialData v2 carries only pair_style/species/model_family/scan_verdict; factory scans at creation; calc-time re-scan always runs (forged verdict rejected); mliap/MLIP needs allow_unsafe_potentials + allow verdict, deny absolute; species check via kind.properties (getattr degrade); optional preflight_run0 setting (off by default).
+
+
+## Resolution (follow-up: potential input now optional)
+
+`lammps.base` `potential` input is `required=False`: with a built-in pair style and
+inline `pair_coeff` params no potential file is written and no scan/species check
+runs; a command referencing `potential.dat` without a `potential` input is
+rejected at prepare time. Covered by `test_prepare_without_potential_inline_pair_coeff`,
+`test_potential_dat_reference_without_potential_rejected` and the e2e
+`test_end_to_end_run_without_potential_file` (real LAMMPS, exit 0).
