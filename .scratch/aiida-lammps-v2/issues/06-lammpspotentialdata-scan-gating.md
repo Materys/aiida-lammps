@@ -29,3 +29,13 @@ runs; a command referencing `potential.dat` without a `potential` input is
 rejected at prepare time. Covered by `test_prepare_without_potential_inline_pair_coeff`,
 `test_potential_dat_reference_without_potential_rejected` and the e2e
 `test_end_to_end_run_without_potential_file` (real LAMMPS, exit 0).
+
+
+## Resolution (follow-up: explicit neither/both semantics)
+
+- Neither: no `potential` input AND no `pair_style` in `parameters.commands` ->
+  rejected at input validation and again at prepare time ("No potential specified").
+- Both: `potential` input + inline `pair_coeff` -> allowed; the file is still written
+  and scanned, and a warning is logged when no command references `potential.dat`
+  (file unused by LAMMPS). Referencing `potential.dat` without a `potential`
+  input remains an error.

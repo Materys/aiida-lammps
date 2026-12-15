@@ -331,3 +331,25 @@ def test_end_to_end_run_without_potential_file(
     assert "results" in node.outputs
     assert "trajectory" in node.outputs
     assert node.outputs.trajectory.number_steps == 5
+
+
+def test_no_potential_and_no_pair_style_rejected(
+    aiida_profile, lammps_code, structure_al, base_commands
+):
+    """Neither a potential input nor a pair_style command: rejected early."""
+    commands = [
+        c for c in base_commands if c["command"] not in ("pair_style", "pair_coeff")
+    ]
+    with pytest.raises(Exception, match="No potential specified"):
+        _make_process_no_potential(lammps_code, structure_al, commands)
+
+
+def test_potential_given_but_unreferenced_still_works(
+    aiida_profile, lammps_code, structure_al, potential_lj, base_commands
+):
+    """Both potential input and inline pair_coeff: allowed (file unused by LAMMPS)."""
+    process = _make_process(lammps_code, structure_al, potential_lj, base_commands)
+    folder, _calcinfo = _prepare(process)
+    # potential.dat is still written (and was scanned) even if unreferenced
+    assert "potential.dat" in folder.get_content_list()
+    assert "pair_coeff * * 0.1 1.0" in _read(folder, "input.in")

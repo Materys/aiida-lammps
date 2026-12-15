@@ -118,7 +118,9 @@ The node carries only `pair_style`, `species`, `model_family`, `scan_verdict`.
 input is **optional**: omit it when using a built-in pair style with inline
 `pair_coeff` parameters (`pair_coeff * * 0.1 1.0`) -- `potential.dat` is then not
 written and no scan/species check runs; referencing `potential.dat` in a command
-without a `potential` input is rejected. Species are
+without a `potential` input is rejected. Specifying *neither* (no `potential` and no
+`pair_style` command) is rejected at validation time; specifying *both* is allowed
+(the file is still scanned, with a warning if no command references it). Species are
 validated against the structure's kinds (`Kind.properties` on the aiida-core
 fork, e.g. `potential_symbol`), degrading gracefully on upstream aiida-core.
 

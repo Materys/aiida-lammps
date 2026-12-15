@@ -290,6 +290,14 @@ class LammpsBaseCalculation(CalcJob):
                 check_species(value["potential"], value["structure"])
             except ValidationError as exc:
                 return str(exc)
+        commands = parameters.get("commands") or []
+        has_pair_style = any(e.get("command") == "pair_style" for e in commands)
+        if "potential" not in value and not has_pair_style:
+            return (
+                "No potential specified: pass a 'potential' input (potential "
+                "file, referenced e.g. via 'pair_coeff * * potential.dat') or add "
+                "a 'pair_style' command (with 'pair_coeff') to parameters.commands"
+            )
         return None
 
     # ------------------------------------------------------------------ preparation
@@ -324,11 +332,24 @@ class LammpsBaseCalculation(CalcJob):
         # Calc-time re-scan of the potential (stored scan_verdict is never trusted).
         # Optional input: skip entirely when the run uses inline pair_coeff params.
         allow_unsafe_potentials = bool(self.inputs.allow_unsafe_potentials.value)
+        has_pair_style = any(e.get("command") == "pair_style" for e in commands)
+        if "potential" not in self.inputs and not has_pair_style:
+            raise InputValidationError(
+                "No potential specified: pass a 'potential' input (potential "
+                "file, referenced e.g. via 'pair_coeff * * potential.dat') or add "
+                "a 'pair_style' command (with 'pair_coeff') to the command list"
+            )
         if "potential" in self.inputs:
             rescan_and_gate(
                 self.inputs.potential, allow_unsafe_potentials=allow_unsafe_potentials
             )
             check_species(self.inputs.potential, self.inputs.structure)
+            if not any(POTENTIAL_FILENAME in e.get("args", []) for e in commands):
+                self.logger.warning(
+                    "'potential' input given but no command references %r; "
+                    "the file is written and scanned but unused by LAMMPS",
+                    POTENTIAL_FILENAME,
+                )
         else:
             # a command list referencing potential.dat without a potential input is an error
             for entry in commands:
