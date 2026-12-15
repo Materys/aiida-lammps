@@ -85,6 +85,13 @@ pre-commit = ['pre-commit~=4.0']
 "lammps.relax" = "aiida_lammps.workflows.relax:LammpsRelaxWorkChain"
 "lammps.md" = "aiida_lammps.workflows.molecular_dynamics:LammpsMDWorkChain"
 
+# System presets for the optional `system` input of `lammps.base`. The bundled
+# presets ship as declarative JSON in src/aiida_lammps/validation/presets/*.json;
+# third-party packages register their own here, e.g.
+# "my_preset" = "my_package.presets:MY_PRESET" (a mapping with the same keys as
+# a bundled preset JSON; an optional callable "validate" hook is allowed).
+[project.entry-points."aiida_lammps.system_presets"]
+
 [tool.flit.module]
 name = "aiida_lammps"
 
