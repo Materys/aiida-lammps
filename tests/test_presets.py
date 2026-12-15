@@ -34,6 +34,7 @@ from aiida_lammps.validation.presets import (
     available_presets,
     get_preset,
     resolve_system,
+    validate_preset_inputs,
 )
 from aiida_lammps.validation.validator import (
     default_schema_version,
@@ -506,3 +507,118 @@ def test_prepare_for_submission_rejects_unknown_preset(
     monkeypatch.setattr(presets, "load_presets", dict)
     with pytest.raises(InputValidationError, match="Unknown system preset"):
         _prepare(process)
+
+
+# ------------------------------------------------- semantic preset checks (integrator wiring)
+
+
+def _structure_with_arrays(**arrays):
+    import numpy as np
+
+    structure = orm.StructureData(cell=[[10.0, 0, 0], [0, 10.0, 0], [0, 0, 10.0]])
+    structure.append_atom(position=[0.0, 0.0, 0.0], symbols="H")
+    structure.append_atom(position=[1.0, 0.0, 0.0], symbols="H")
+    for name, value in arrays.items():
+        structure.set_array(name, np.asarray(value))
+    return structure
+
+
+def _preset(**overrides):
+    spec = {"name": "testpreset", "description": "test preset"}
+    spec.update(overrides)
+    return SystemPreset.from_spec("testpreset", spec)
+
+
+class _FakePotential:
+    def __init__(self, is_mlip=False, pair_style="lj/cut"):
+        self._is_mlip = is_mlip
+        self.pair_style = pair_style
+        self.species = ["H"]
+
+    @property
+    def is_mlip(self):
+        return self._is_mlip
+
+
+def test_validate_preset_inputs_requires_bonds():
+    preset = _preset(requires_bonds=True)
+    with pytest.raises(InputValidationError, match="bonds"):
+        validate_preset_inputs(
+            preset, {"preset": "testpreset"}, structure=_structure_with_arrays()
+        )
+    ok = _structure_with_arrays(bonds=[[0, 1]])
+    validate_preset_inputs(preset, {"preset": "testpreset"}, structure=ok)
+
+
+def test_validate_preset_inputs_requires_typed_points_at_typing_calcfunction():
+    preset = _preset(requires_typed=True)
+    with pytest.raises(InputValidationError, match=r"lammps.typing"):
+        validate_preset_inputs(
+            preset, {"preset": "testpreset"}, structure=_structure_with_arrays()
+        )
+    ok = _structure_with_arrays(typing=[1, 1])
+    validate_preset_inputs(preset, {"preset": "testpreset"}, structure=ok)
+
+
+def test_validate_preset_inputs_is_mlip():
+    preset = _preset(is_mlip=True)
+    with pytest.raises(InputValidationError, match="potential"):
+        validate_preset_inputs(
+            preset, {"preset": "testpreset"}, structure=_structure_with_arrays()
+        )
+    with pytest.raises(InputValidationError, match="MLIP"):
+        validate_preset_inputs(
+            preset, {"preset": "testpreset"}, potential=_FakePotential(is_mlip=False)
+        )
+    validate_preset_inputs(
+        preset,
+        {"preset": "testpreset"},
+        potential=_FakePotential(is_mlip=True, pair_style="mliap unified"),
+    )
+
+
+def test_validate_preset_inputs_pair_style_allow_deny():
+    allow = _preset(pair_style_allow=["reaxff"])
+    commands = [{"command": "pair_style", "args": ["lj/cut"]}]
+    with pytest.raises(InputValidationError, match="reaxff"):
+        validate_preset_inputs(allow, None, commands=commands)
+    validate_preset_inputs(
+        allow, None, commands=[{"command": "pair_style", "args": ["reaxff"]}]
+    )
+    # fallback to the potential's pair_style when no pair_style command exists
+    validate_preset_inputs(allow, None, potential=_FakePotential(pair_style="reaxff"))
+    deny = _preset(pair_style_deny=["mliap"])
+    with pytest.raises(InputValidationError, match="forbids"):
+        validate_preset_inputs(
+            deny, None, potential=_FakePotential(pair_style="mliap unified")
+        )
+
+
+def test_validate_preset_inputs_hook_string_becomes_error():
+    def hook(preset, system, structure, potential, commands):
+        return "hook says no"
+
+    preset = _preset(validate=hook)
+    with pytest.raises(InputValidationError, match="hook says no"):
+        validate_preset_inputs(preset, None)
+
+
+def test_augment_commands_context_placeholders():
+    preset = _preset(
+        command_injections=[
+            {
+                "command": "pair_coeff",
+                "args": ["*", "*", "{potential_filename}", "{species}"],
+            },
+            {"command": "log", "args": ["run_{potential_filename}.log"]},
+        ]
+    )
+    context = {"potential_filename": "potential.dat", "species": ["H", "C"]}
+    out = augment_commands([], preset, context)
+    assert out[0] == {
+        "command": "pair_coeff",
+        "args": ["*", "*", "potential.dat", "H", "C"],
+    }
+    assert out[1] == {"command": "log", "args": ["run_potential.dat.log"]}
+    with pytest.raises(InputValidationError, match="not provided"):
+        augment_commands([], preset, {"potential_filename": "potential.dat"})
