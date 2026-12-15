@@ -3,7 +3,7 @@
 ## v2.0.0 (unreleased) — BREAKING
 
 - `lammps.base` is now a schema-driven, single-run generator: the input is an ordered command list (`parameters.commands`, list of `{command, args}`) validated against a versioned bundled JSON schema (one per pinned LAMMPS release, selected via `settings.schema_version`).
-- `lammps.raw` is **evicted**; the v1 block-dict `parameters` input and the `metadata.options.*_filename` inputs are **dropped**.
+- `lammps.raw` is re-implemented as a **gated escape hatch**: the verbatim `script` is not schema-validated but is scanned line-by-line against the denylist (opt-out `allow_unsafe_commands`), every `files` entry is potcheck-scanned (`deny` absolute, MLIP needs `allow_unsafe_potentials`), and filenames/extra cmdline params get the same CWE-78 treatment as `lammps.base`. The v1 block-dict `parameters` input and the `metadata.options.*_filename` inputs are **dropped**.
 - Hard denylist of dangerous LAMMPS commands/styles (shell, python, plugin load, mdi, imd/ipi, geturl, kim, dump movie/molfile, pair_style runner, variable getenv/file/atomfile), opt-out per run via `allow_unsafe_commands` (default False).
 - CWE-78 mitigation: all filename args sanitized against the `.gz` popen injection; `-mdi`/`-in`/`-pk` filtered from `additional_cmdline_params`.
 - ML potential files are scanned at upload and re-scanned at calc time by the scan-only `potcheck` Rust scanner (native + wasm); MLIP files / `pair_style mliap unified` additionally require `allow_unsafe_potentials` (default False); a `deny` verdict is absolute.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+import shlex
 
 from aiida import orm
 import numpy as np
@@ -131,14 +132,16 @@ def generate_lammps_structure(
 
 
 def parse_lammps_data_file(
-    content: str, input_structure: orm.StructureData
+    content: str, input_structure: orm.StructureData | None = None
 ) -> orm.StructureData:
     """Parse a LAMMPS data file (as written by ``write_data``) into a StructureData.
 
     The atom type ids map back to the input structure's kinds by order of first
     appearance (the same mapping ``generate_lammps_structure`` uses), so the
     returned structure reuses the input ``Kind`` objects -- including their
-    ``properties`` on the aiida-core fork.
+    ``properties`` on the aiida-core fork. If ``input_structure`` is None (raw
+    scripts have no structure input), placeholder kinds named ``kind<id>`` with
+    dummy symbol ``X`` are created from the type ids found in the file.
     """
     # pylint: disable=too-many-locals, too-many-branches
     lines = [line.rstrip() for line in content.splitlines()]
@@ -212,16 +215,31 @@ def parse_lammps_data_file(
             [0.0, 0.0, box[5] - box[4]],
         ]
 
-    # kind order by first appearance in the input structure (as the writer used)
-    kind_order: list[str] = []
-    for site in input_structure.sites:
-        if site.kind_name not in kind_order:
-            kind_order.append(site.kind_name)
+    if input_structure is not None:
+        # kind order by first appearance in the input structure (as the writer used)
+        kind_order: list[str] = []
+        for site in input_structure.sites:
+            if site.kind_name not in kind_order:
+                kind_order.append(site.kind_name)
+        # reuse the input Kind objects (incl. `properties` on the aiida-core fork)
+        kind_by_name = {kind.name: kind for kind in input_structure.kinds}
+        new_kinds = list(input_structure.kinds)
+    else:
+        # raw script: synthesize placeholder kinds from the type ids in the file
+        kind_order = []
+        for type_id, _coords in atoms:
+            name = f"kind{type_id}"
+            if name not in kind_order:
+                kind_order.append(name)
+        kind_by_name = {}
+        new_kinds = []
+        for name in kind_order:
+            kind = orm.Kind(symbols="X", name=name)
+            kind_by_name[name] = kind
+            new_kinds.append(kind)
 
-    # reuse the input Kind objects (incl. `properties` on the aiida-core fork)
-    kind_by_name = {kind.name: kind for kind in input_structure.kinds}
     structure = orm.StructureData(cell=cell)
-    for kind in input_structure.kinds:
+    for kind in new_kinds:
         structure.append_kind(kind)
     # the box may not be origin-aligned (e.g. after box/relax); shift the
     # parsed cartesian coordinates so they are relative to the cell origin
@@ -292,3 +310,42 @@ def join_keywords(dct, ignore=None) -> str:
             if k not in ignore
         ]
     )
+
+
+def script_to_commands(text: str) -> list[dict]:
+    """Split a raw LAMMPS input script into a v2-style command list.
+
+    Handles ``#`` comments and ``&`` line continuations. Used for raw
+    scripts (``lammps.raw``) where there is no structured ``parameters`` input:
+    the result is only used for denylist scanning, filename sanitization and
+    output-file discovery -- never rendered back.
+
+    :param text: the raw LAMMPS input script
+    :return: list of ``{"command": str, "args": [str, ...]}`` dicts
+    """
+    # join continuation lines, strip comments
+    logical: list[str] = []
+    buffer = ""
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if line.endswith("&"):
+            buffer += line[:-1] + " "
+            continue
+        buffer += line
+        if buffer.strip():
+            logical.append(buffer.strip())
+        buffer = ""
+    if buffer.strip():
+        logical.append(buffer.strip())
+
+    commands: list[dict] = []
+    for line in logical:
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            # unbalanced quotes: fall back to whitespace splitting
+            tokens = line.split()
+        if not tokens:
+            continue
+        commands.append({"command": tokens[0], "args": tokens[1:]})
+    return commands

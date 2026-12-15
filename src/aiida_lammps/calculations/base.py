@@ -5,7 +5,8 @@ against a versioned bundled schema (``settings.schema_version`` takes
 precedence over ``parameters.schema_version``). Dangerous commands are
 denylisted (opt-out: ``allow_unsafe_commands``), MLIP potentials are gated
 (opt-in: ``allow_unsafe_potentials`` + passing scan), and every filename arg
-is sanitized against the CWE-78 popen injection. ``lammps.raw`` is evicted.
+is sanitized against the CWE-78 popen injection. ``lammps.raw`` exists as a gated
+escape hatch (see ``calculations/raw.py``).
 """
 
 from __future__ import annotations
@@ -46,6 +47,101 @@ OUTPUT_FILENAME = "lammps.out"
 LOG_FILENAME = "log.lammps"
 RESTART_FILENAME = "lammps.restart"
 PARENT_RESTART_FILENAME = "input_lammps.restart"
+
+
+def define_calc_outputs(spec) -> None:
+    """Output ports shared by all v2 LAMMPS calculations (base and raw)."""
+    spec.output(
+        "results",
+        valid_type=orm.Dict,
+        required=True,
+        help="Data extracted from the LAMMPS output file",
+    )
+    spec.output(
+        "trajectory",
+        valid_type=orm.Data,
+        required=False,
+        help="Primary trajectory (binary by default; legacy zip for explicit text dumps)",
+    )
+    spec.output(
+        "time_dependent_computes",
+        valid_type=orm.ArrayData,
+        required=False,
+        help="Time-dependent compute arrays parsed from lammps.out",
+    )
+    spec.output(
+        "restartfile",
+        valid_type=orm.SinglefileData,
+        required=False,
+        help="Restartfile produced by the run, if any",
+    )
+    spec.output(
+        "structure",
+        valid_type=orm.StructureData,
+        required=False,
+        help="Final structure, if a write_data command is present",
+    )
+
+
+def define_calc_exit_codes(spec) -> None:
+    """Exit codes shared by all v2 LAMMPS calculations (v1 numbering kept)."""
+    spec.exit_code(
+        301,
+        "ERROR_NO_RETRIEVED_FOLDER",
+        message="the retrieved folder data node could not be accessed.",
+        invalidates_cache=True,
+    )
+    spec.exit_code(
+        302,
+        "ERROR_STDOUT_FILE_MISSING",
+        message="the stdout output file was not found",
+    )
+    spec.exit_code(
+        303,
+        "ERROR_STDERR_FILE_MISSING",
+        message="the stderr output file was not found",
+    )
+    spec.exit_code(
+        304,
+        "ERROR_OUTPUT_FILE_MISSING",
+        message="the output file is missing, it is possible that LAMMPS never ran",
+    )
+    spec.exit_code(
+        305,
+        "ERROR_LOG_FILE_MISSING",
+        message="the file with the lammps log was not found",
+        invalidates_cache=True,
+    )
+    spec.exit_code(
+        308,
+        "ERROR_RESTART_FILE_MISSING",
+        message="the file with the restart information was not found",
+    )
+    spec.exit_code(
+        309,
+        "ERROR_PARSER_DETECTED_LAMMPS_RUN_ERROR",
+        message="The parser detected the lammps error :{error}",
+    )
+    spec.exit_code(
+        400,
+        "ERROR_OUT_OF_WALLTIME",
+        message="The calculation stopped prematurely because it ran out of walltime.",
+    )
+    spec.exit_code(
+        401,
+        "ERROR_ENERGY_NOT_CONVERGED",
+        message="The energy tolerance was not reached at minimization.",
+    )
+    spec.exit_code(
+        402,
+        "ERROR_FORCE_NOT_CONVERGED",
+        message="The force tolerance was not reached at minimization.",
+    )
+    spec.exit_code(
+        1001,
+        "ERROR_PARSING_OUTFILE",
+        message="error parsing the output file has failed.",
+    )
 
 
 class LammpsBaseCalculation(CalcJob):
@@ -119,93 +215,8 @@ class LammpsBaseCalculation(CalcJob):
         # default to the bundled v2 parser (v1 set this via metadata.options)
         spec.inputs["metadata"]["options"]["parser_name"].default = "lammps.base"
 
-        spec.output(
-            "results",
-            valid_type=orm.Dict,
-            required=True,
-            help="Data extracted from the LAMMPS output file",
-        )
-        spec.output(
-            "trajectory",
-            valid_type=orm.Data,
-            required=False,
-            help="Primary trajectory (binary by default; legacy zip for explicit text dumps)",
-        )
-        spec.output(
-            "time_dependent_computes",
-            valid_type=orm.ArrayData,
-            required=False,
-            help="Time-dependent compute arrays parsed from lammps.out",
-        )
-        spec.output(
-            "restartfile",
-            valid_type=orm.SinglefileData,
-            required=False,
-            help="Restartfile produced by the run, if any",
-        )
-        spec.output(
-            "structure",
-            valid_type=orm.StructureData,
-            required=False,
-            help="Final structure, if a write_data command is present",
-        )
-        spec.exit_code(
-            301,
-            "ERROR_NO_RETRIEVED_FOLDER",
-            message="the retrieved folder data node could not be accessed.",
-            invalidates_cache=True,
-        )
-        spec.exit_code(
-            302,
-            "ERROR_STDOUT_FILE_MISSING",
-            message="the stdout output file was not found",
-        )
-        spec.exit_code(
-            303,
-            "ERROR_STDERR_FILE_MISSING",
-            message="the stderr output file was not found",
-        )
-        spec.exit_code(
-            304,
-            "ERROR_OUTPUT_FILE_MISSING",
-            message="the output file is missing, it is possible that LAMMPS never ran",
-        )
-        spec.exit_code(
-            305,
-            "ERROR_LOG_FILE_MISSING",
-            message="the file with the lammps log was not found",
-            invalidates_cache=True,
-        )
-        spec.exit_code(
-            308,
-            "ERROR_RESTART_FILE_MISSING",
-            message="the file with the restart information was not found",
-        )
-        spec.exit_code(
-            309,
-            "ERROR_PARSER_DETECTED_LAMMPS_RUN_ERROR",
-            message="The parser detected the lammps error :{error}",
-        )
-        spec.exit_code(
-            400,
-            "ERROR_OUT_OF_WALLTIME",
-            message="The calculation stopped prematurely because it ran out of walltime.",
-        )
-        spec.exit_code(
-            401,
-            "ERROR_ENERGY_NOT_CONVERGED",
-            message="The energy tolerance was not reached at minimization.",
-        )
-        spec.exit_code(
-            402,
-            "ERROR_FORCE_NOT_CONVERGED",
-            message="The force tolerance was not reached at minimization.",
-        )
-        spec.exit_code(
-            1001,
-            "ERROR_PARSING_OUTFILE",
-            message="error parsing the output file has failed.",
-        )
+        define_calc_outputs(spec)
+        define_calc_exit_codes(spec)
 
     # ------------------------------------------------------------------ validators
 
