@@ -1,0 +1,490 @@
+"""Pure topology functions over a StructureData's named arrays.
+
+This module implements molecule inference and similarity grouping for the
+system-preset feature (ticket 03). Everything here is a pure function of a
+:class:`aiida.orm.StructureData`: no I/O, no database access, no new
+dependencies beyond numpy.
+
+Bonds are **user input only**. They are read from the ``bonds`` named array of
+the structure (shape ``(M, 2)``); bonds are *never* inferred from coordinates.
+
+Index convention
+----------------
+Bond indices are **0-based** (Python convention, matching array indices). A
+1-based array is also accepted when it is unambiguous, i.e. when it contains
+the index ``n_atoms`` (impossible for 0-based) and no ``0``; in that case all
+indices are shifted down by one. Any other input is treated as 0-based, so a
+bond list whose indices all lie below ``n_atoms`` is always interpreted
+0-based even if the user meant 1-based.
+
+Outputs
+-------
+:func:`infer_molecules` returns per-atom ``molecule_ids`` (0-based, contiguous
+connected-component labels under the minimum-image convention; a structure
+without a ``bonds`` array gets all zeros and no error) together with the
+minimum-image-unwrapped positions of each molecule.
+:func:`group_molecules_by_similarity` buckets the molecules into similarity
+categories via a Weisfeiler-Lehman canonical signature over
+(element symbol, bond order), guarded by an explicit backtracking
+isomorphism check so that non-isomorphic members of a hash-colliding bucket
+are split out. For every molecule it also returns the atom-index mapping from
+its category representative, which ticket 04 uses to back-assign per-atom
+typing results.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+
+import numpy as np
+
+BONDS_ARRAY = "bonds"
+BOND_TYPES_ARRAY = "bond_types"
+MOLECULE_IDS_ARRAY = "molecule_ids"
+
+#: Bond label used when the structure carries no ``bond_types`` array.
+DEFAULT_BOND_ORDER = 1.0
+
+
+@dataclass(frozen=True)
+class MoleculeInference:
+    """Result of :func:`infer_molecules`.
+
+    :param molecule_ids: ``(N,)`` int array, per-atom molecule id (0-based,
+        contiguous). All zeros when the structure has no ``bonds`` array.
+    :param components: tuple of ``(size,)`` int arrays, the atom indices of
+        each molecule, ordered by molecule id.
+    :param unwrapped_positions: ``(N, 3)`` float array, positions unwrapped per
+        molecule with the minimum-image convention along periodic directions.
+    :param bonds: ``(M, 2)`` int array, the normalized (0-based) bond list.
+    :param bond_orders: ``(M,)`` float array, the per-bond label (bond order).
+    """
+
+    molecule_ids: np.ndarray
+    components: tuple[np.ndarray, ...]
+    unwrapped_positions: np.ndarray
+    bonds: np.ndarray
+    bond_orders: np.ndarray
+
+
+@dataclass(frozen=True)
+class SimilarityGrouping:
+    """Result of :func:`group_molecules_by_similarity`.
+
+    :param category_ids: ``(n_molecules,)`` int array, category id per molecule id.
+    :param signatures: tuple of WL canonical signatures, one per molecule id.
+    :param representatives: ``(n_categories,)`` int array, the molecule id
+        chosen as representative of each category.
+    :param mappings: tuple of ``(rep_size,)`` int arrays, one per molecule id.
+        ``mappings[m][r]`` is the atom index in molecule ``m`` that corresponds
+        to position ``r`` in the representative of ``m``'s category (for the
+        representative itself this is its own atom list). Back-assignment of
+        per-atom results computed on the representative is therefore
+        ``result[mappings[m]] = representative_result``.
+    """
+
+    category_ids: np.ndarray
+    signatures: tuple[str, ...]
+    representatives: np.ndarray
+    mappings: tuple[np.ndarray, ...]
+
+
+# ---------------------------------------------------------------------------
+# input normalization
+# ---------------------------------------------------------------------------
+
+
+def normalize_bonds(bonds, n_atoms: int) -> np.ndarray:
+    """Validate and normalize a raw ``bonds`` array to 0-based ``(M, 2)`` int64.
+
+    1-based input is accepted only when unambiguous (contains ``n_atoms`` and
+    no ``0``); see the module docstring. Raises :class:`ValueError` on bad
+    shape, non-integer entries, out-of-range indices or self-bonds.
+    """
+    arr = np.asarray(bonds)
+    if arr.size == 0:
+        return np.empty((0, 2), dtype=np.int64)
+    if arr.ndim != 2 or arr.shape[1] != 2:
+        raise ValueError(f"bonds array must have shape (M, 2), got {arr.shape}")
+    if not np.issubdtype(arr.dtype, np.integer) and (
+        not np.all(np.isfinite(arr)) or not np.all(arr == np.floor(arr))
+    ):
+        raise ValueError("bonds array must contain integer atom indices")
+    arr = arr.astype(np.int64)
+    if arr.min() >= 1 and arr.max() == n_atoms:
+        arr = arr - 1  # unambiguous 1-based input
+    if arr.min() < 0 or arr.max() >= n_atoms:
+        raise ValueError(
+            f"bonds array contains atom index out of range for {n_atoms} atoms: "
+            f"min={arr.min()}, max={arr.max()}"
+        )
+    if np.any(arr[:, 0] == arr[:, 1]):
+        raise ValueError("bonds array contains a self-bond (both indices equal)")
+    return arr
+
+
+def _bond_orders(structure, n_bonds: int) -> np.ndarray:
+    if BOND_TYPES_ARRAY not in structure.get_arraynames():
+        return np.full(n_bonds, DEFAULT_BOND_ORDER, dtype=np.float64)
+    types = np.asarray(structure.get_array(BOND_TYPES_ARRAY))
+    if types.ndim == 2 and types.shape[1] == 1:
+        types = types[:, 0]
+    if types.shape != (n_bonds,):
+        raise ValueError(
+            f"bond_types array must have shape ({n_bonds},) to match the {n_bonds} bonds, got {types.shape}"
+        )
+    return types.astype(np.float64)
+
+
+def _positions(structure) -> np.ndarray:
+    return np.asarray([site.position for site in structure.sites], dtype=np.float64)
+
+
+def _element_label(structure, atom_index: int) -> str:
+    kind = structure.get_kind(structure.sites[atom_index].kind_name)
+    symbols = tuple(kind.symbols)
+    return symbols[0] if len(symbols) == 1 else "(" + ",".join(symbols) + ")"
+
+
+# ---------------------------------------------------------------------------
+# molecule inference (connected components + minimum-image unwrapping)
+# ---------------------------------------------------------------------------
+
+
+def _minimum_image(cell: np.ndarray, pbc, displacement: np.ndarray) -> np.ndarray:
+    """Apply the minimum-image convention to a Cartesian displacement.
+
+    Only directions with ``pbc`` True are wrapped. ``cell`` rows are the
+    lattice vectors (ASE/aiida convention: cartesian = frac @ cell).
+    """
+    if not any(pbc):
+        return displacement
+    cell = np.asarray(cell, dtype=np.float64)
+    if abs(np.linalg.det(cell)) < 1e-12:
+        raise ValueError("cannot apply the minimum-image convention to a singular cell")
+    frac = displacement @ np.linalg.inv(cell)
+    for dim in range(3):
+        if pbc[dim]:
+            frac[dim] -= np.round(frac[dim])
+    return frac @ cell
+
+
+def _components(bonds: np.ndarray, n_atoms: int) -> tuple[np.ndarray, ...]:
+    """Connected components of the bond graph via union-find.
+
+    Returns atom-index arrays ordered by smallest member index; molecule ids
+    are the positions in this tuple.
+    """
+    parent = list(range(n_atoms))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i, j in bonds:
+        ri, rj = find(int(i)), find(int(j))
+        if ri != rj:
+            parent[max(ri, rj)] = min(ri, rj)
+
+    groups: dict[int, list[int]] = {}
+    for atom in range(n_atoms):
+        groups.setdefault(find(atom), []).append(atom)
+    return tuple(
+        np.asarray(sorted(members), dtype=np.int64)
+        for _, members in sorted(groups.items())
+    )
+
+
+def _unwrap(positions: np.ndarray, cell, pbc, components, bonds) -> np.ndarray:
+    """Unwrap each component with the minimum-image convention along bonds."""
+    unwrapped = positions.copy()
+    cell_arr = np.asarray(cell, dtype=np.float64)
+    for members in components:
+        member_set = {int(a) for a in members}
+        adjacency: dict[int, list[int]] = {int(a): [] for a in members}
+        for i, j in bonds:
+            i, j = int(i), int(j)
+            if i in member_set and j in member_set:
+                adjacency[i].append(j)
+                adjacency[j].append(i)
+        root = int(members[0])
+        visited = {root}
+        stack = [root]
+        while stack:
+            parent = stack.pop()
+            for child in adjacency[parent]:
+                if child not in visited:
+                    visited.add(child)
+                    unwrapped[child] = unwrapped[parent] + _minimum_image(
+                        cell_arr, pbc, positions[child] - positions[parent]
+                    )
+                    stack.append(child)
+    return unwrapped
+
+
+def infer_molecules(structure) -> MoleculeInference:
+    """Infer molecules from the ``bonds`` array of a StructureData.
+
+    Connected components of the bond graph give the per-atom ``molecule_ids``
+    (0-based, contiguous, assigned by smallest atom index). Each component is
+    unwrapped with the minimum-image convention along its bonds using
+    ``structure.cell``/``structure.pbc``. A structure without a ``bonds`` array
+    yields all-zero molecule ids and no error.
+    """
+    n_atoms = len(structure.sites)
+    positions = _positions(structure)
+    if BONDS_ARRAY not in structure.get_arraynames():
+        empty_bonds = np.empty((0, 2), dtype=np.int64)
+        return MoleculeInference(
+            molecule_ids=np.zeros(n_atoms, dtype=np.int64),
+            components=(np.arange(n_atoms, dtype=np.int64),),
+            unwrapped_positions=positions,
+            bonds=empty_bonds,
+            bond_orders=np.empty(0, dtype=np.float64),
+        )
+    bonds = normalize_bonds(structure.get_array(BONDS_ARRAY), n_atoms)
+    bond_orders = _bond_orders(structure, len(bonds))
+    components = _components(bonds, n_atoms)
+    molecule_ids = np.empty(n_atoms, dtype=np.int64)
+    for mol_id, members in enumerate(components):
+        molecule_ids[members] = mol_id
+    unwrapped = _unwrap(positions, structure.cell, structure.pbc, components, bonds)
+    return MoleculeInference(
+        molecule_ids=molecule_ids,
+        components=components,
+        unwrapped_positions=unwrapped,
+        bonds=bonds,
+        bond_orders=bond_orders,
+    )
+
+
+def get_molecule_ids(structure) -> np.ndarray:
+    """Return the per-atom ``molecule_ids`` int array for a structure.
+
+    Store it on the structure with
+    ``structure.set_array('molecule_ids', get_molecule_ids(structure))``
+    (only possible before the node is stored).
+    """
+    return infer_molecules(structure).molecule_ids
+
+
+# ---------------------------------------------------------------------------
+# component graphs, WL signatures, isomorphism
+# ---------------------------------------------------------------------------
+
+
+def _edge_label(order: float) -> str:
+    return f"{order:g}"
+
+
+def _component_graph(
+    structure, inference: MoleculeInference, atoms
+) -> tuple[list[str], list[list[tuple[int, str]]]]:
+    """(element labels, adjacency with edge labels) of a component, local indices."""
+    atoms = [int(a) for a in atoms]
+    local = {a: k for k, a in enumerate(atoms)}
+    labels = [_element_label(structure, a) for a in atoms]
+    adjacency: list[list[tuple[int, str]]] = [[] for _ in atoms]
+    for (i, j), order in zip(inference.bonds, inference.bond_orders):
+        i, j = int(i), int(j)
+        if i in local and j in local:
+            adjacency[local[i]].append((local[j], _edge_label(order)))
+            adjacency[local[j]].append((local[i], _edge_label(order)))
+    return labels, adjacency
+
+
+def _hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def wl_signature(structure, atoms, inference: MoleculeInference | None = None) -> str:
+    """Weisfeiler-Lehman canonical signature of a component.
+
+    Node labels start at the element symbol; each round recolors every node
+    with the hash of its own label plus the sorted multiset of
+    (edge label, neighbor label). The final signature hashes the sorted
+    multiset of final node labels together with the sorted bond multiset, so
+    it is invariant under relabeling of the atoms. ``atoms`` are global atom
+    indices of the component.
+    """
+    inference = inference or infer_molecules(structure)
+    labels, adjacency = _component_graph(structure, inference, atoms)
+    current = list(labels)
+    n = len(current)
+    for _ in range(n):
+        new = [
+            _hash(
+                current[i]
+                + "|"
+                + ",".join(sorted(f"{el}:{current[j]}" for j, el in adjacency[i]))
+            )
+            for i in range(n)
+        ]
+        if len(set(new)) == len(set(current)) and sorted(new) == sorted(current):
+            break  # partition is stable
+        current = new
+    edge_multiset = sorted(
+        f"{min(i, j)}-{max(i, j)}:{el}"
+        for i in range(n)
+        for j, el in adjacency[i]
+        if i < j
+    )
+    return _hash(",".join(sorted(current)) + "#" + ",".join(edge_multiset))
+
+
+def _isomorphism(
+    labels_a: list[str],
+    adj_a: list[list[tuple[int, str]]],
+    labels_b: list[str],
+    adj_b: list[list[tuple[int, str]]],
+) -> np.ndarray | None:
+    """Backtracking (VF2-style) graph isomorphism between two labeled multigraphs.
+
+    Returns an array ``f`` with ``f[i]`` the local index in B matched to local
+    index ``i`` in A, or None if no isomorphism exists. Node labels must match
+    and the multiset of edge labels on every mapped pair must match.
+    """
+    n = len(labels_a)
+    if n != len(labels_b) or n == 0:
+        return None if n != len(labels_b) else np.arange(0, dtype=np.int64)
+
+    def node_key(labels, adj, i):
+        return (labels[i], len(adj[i]), tuple(sorted(el for _, el in adj[i])))
+
+    keys_b = [node_key(labels_b, adj_b, j) for j in range(n)]
+    if sorted(node_key(labels_a, adj_a, i) for i in range(n)) != sorted(keys_b):
+        return None
+
+    def edge_labels(adj, x, y):
+        return sorted(el for j, el in adj[x] if j == y)
+
+    mapping = [-1] * n
+    used = [False] * n
+
+    def candidates(i):
+        return [
+            j
+            for j in range(n)
+            if not used[j] and keys_b[j] == node_key(labels_a, adj_a, i)
+        ]
+
+    def consistent(i, j):
+        for ni, _el in adj_a[i]:
+            mi = mapping[ni]
+            if mi >= 0 and edge_labels(adj_a, i, ni) != edge_labels(adj_b, j, mi):
+                return False
+        return True
+
+    def backtrack():
+        # pick the unmapped A-node with the most mapped neighbors (most constrained)
+        best = None
+        best_score = (-1, -1)
+        for i in range(n):
+            if mapping[i] == -1:
+                score = (
+                    sum(1 for ni, _ in adj_a[i] if mapping[ni] >= 0),
+                    len(adj_a[i]),
+                )
+                if score > best_score:
+                    best, best_score = i, score
+        if best is None:
+            return True
+        for j in candidates(best):
+            if consistent(best, j):
+                mapping[best] = j
+                used[j] = True
+                if backtrack():
+                    return True
+                mapping[best] = -1
+                used[j] = False
+        return False
+
+    return np.asarray(mapping, dtype=np.int64) if backtrack() else None
+
+
+def isomorphism_mapping(
+    structure, atoms_a, atoms_b, inference: MoleculeInference | None = None
+) -> np.ndarray | None:
+    """Atom-index mapping from component ``atoms_a`` to component ``atoms_b``.
+
+    Returns an array ``m`` of length ``len(atoms_a)`` such that atom
+    ``m[r]`` (in ``atoms_b``) corresponds to atom ``atoms_a[r]`` under a
+    label- and bond-order-preserving graph isomorphism, or None if the two
+    components are not isomorphic.
+    """
+    inference = inference or infer_molecules(structure)
+    atoms_a = [int(a) for a in atoms_a]
+    atoms_b = [int(a) for a in atoms_b]
+    labels_a, adj_a = _component_graph(structure, inference, atoms_a)
+    labels_b, adj_b = _component_graph(structure, inference, atoms_b)
+    local = _isomorphism(labels_a, adj_a, labels_b, adj_b)
+    if local is None:
+        return None
+    return np.asarray([atoms_b[li] for li in local], dtype=np.int64)
+
+
+# ---------------------------------------------------------------------------
+# similarity grouping
+# ---------------------------------------------------------------------------
+
+
+def group_molecules_by_similarity(
+    structure, inference: MoleculeInference | None = None, signature_fn=None
+) -> SimilarityGrouping:
+    """Bucket molecules into similarity categories.
+
+    Each molecule gets a Weisfeiler-Lehman canonical signature over
+    (element symbol, bond order) via :func:`wl_signature` (a custom
+    ``signature_fn(structure, atoms, inference) -> str`` may be injected,
+    e.g. to simulate hash collisions). Molecules with equal signatures are
+    only grouped together if an explicit isomorphism check against the
+    category representative succeeds; non-isomorphic members of a colliding
+    bucket are split into their own category.
+
+    Returns per-molecule category ids, signatures, the per-category
+    representative molecule, and for each molecule the atom-index mapping from
+    its representative (see :class:`SimilarityGrouping`).
+    """
+    inference = inference or infer_molecules(structure)
+    signature_fn = signature_fn or wl_signature
+    n_molecules = len(inference.components)
+
+    category_ids = np.empty(n_molecules, dtype=np.int64)
+    signatures: list[str] = []
+    mappings: list[np.ndarray] = []
+    # categories: list of (signature, representative molecule id)
+    categories: list[tuple[str, int]] = []
+
+    for mol in range(n_molecules):
+        atoms = inference.components[mol]
+        signature = signature_fn(structure, atoms, inference)
+        signatures.append(signature)
+        assigned = -1
+        for cat, (cat_sig, rep) in enumerate(categories):
+            if cat_sig != signature:
+                continue
+            mapping = isomorphism_mapping(
+                structure, inference.components[rep], atoms, inference
+            )
+            if mapping is not None:
+                assigned = cat
+                mappings.append(mapping)
+                break
+        if assigned < 0:
+            assigned = len(categories)
+            categories.append((signature, mol))
+            mappings.append(
+                np.asarray(atoms, dtype=np.int64)
+            )  # representative maps to itself
+        category_ids[mol] = assigned
+
+    representatives = np.asarray([rep for _, rep in categories], dtype=np.int64)
+    return SimilarityGrouping(
+        category_ids=category_ids,
+        signatures=tuple(signatures),
+        representatives=representatives,
+        mappings=tuple(mappings),
+    )
