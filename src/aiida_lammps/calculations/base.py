@@ -534,9 +534,20 @@ class LammpsBaseCalculation(CalcJob):
         if settings.get("preflight_run0", False):
             commands.append({"command": "run", "args": ["0"]})
 
-        # write structure file
+        # write structure file; for molecular-style atom styles, molecule IDs are
+        # inferred from the 'bonds' array when the structure does not carry them
+        atom_style = self._atom_style(commands)
+        array_overrides: dict[str, Any] = {}
+        if atom_style in ("molecular", "full") and "molecule_ids" not in set(
+            self.inputs.structure.get_arraynames()
+        ):
+            from aiida_lammps.topology import infer_molecules
+
+            array_overrides["molecule_ids"] = infer_molecules(
+                self.inputs.structure
+            ).molecule_ids
         structure_content, _ = generate_lammps_structure(
-            self.inputs.structure, self._atom_style(commands)
+            self.inputs.structure, atom_style, array_overrides=array_overrides
         )
         with folder.open(STRUCTURE_FILENAME, "w") as handle:
             handle.write(structure_content)
