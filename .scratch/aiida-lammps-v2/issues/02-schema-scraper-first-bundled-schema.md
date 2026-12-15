@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # LLV2-02 — Schema scraper + first bundled schema
 
@@ -11,3 +11,6 @@ Status: ready-for-agent
 - **Acceptance**: one bundled schema for a pinned LAMMPS release; schema validates a
   sample command list; CI drift job exists. Depends on LLV2-01.
 
+## Resolution
+
+tools/scrape_lammps_schema.py scrapes the pinned LAMMPS checkout (115 commands, 2986 styles, required_package from src tree) -> bundled src/aiida_lammps/validation/schemas/lammps-13Nov2026.json; CI drift job .github/workflows/schema-drift.yml re-scrapes pinned commit e6dfbdf57f and diffs.

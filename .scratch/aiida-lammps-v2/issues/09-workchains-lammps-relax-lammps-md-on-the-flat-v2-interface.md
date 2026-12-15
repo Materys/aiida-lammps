@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # LLV2-09 — Workchains `lammps.relax` / `lammps.md` on the flat v2 interface
 
@@ -9,3 +9,16 @@ Status: ready-for-agent
   restart; md produces the templated command list; both expose the two
   `allow_unsafe_*` inputs. Depends on LLV2-03, LLV2-08.
 
+## Resolution (updated after clarification)
+
+lammps.base remains the low-level building block (ordered command list). relax/md
+are standalone high-level templates: setup via `lammps.parameters.commands`, run
+configured through `relax.*` (etol/ftol/maxiter/maxeval) and `md.*` (steps/algo/
+integrator/integrator_constraints/velocity/run_keywords) knobs, translated into
+appended `minimize`+`write_restart` (relax) and `run_style`/`fix`/`velocity`/`run` (md)
+commands; md.algo/md.integrator validated against the bundled schema. MD e2e with real
+LAMMPS verified (generated input.in shown in test run). Both expose lammps.allow_unsafe_*.
+
+## Resolution (original flat version)
+
+lammps.relax (appends minimize+write_restart, convergence loop) and lammps.md (templated run) flat on lammps.base via lammps.commands; both expose lammps.allow_unsafe_*; relax e2e run exit 0 with trajectory+restartfile outputs.

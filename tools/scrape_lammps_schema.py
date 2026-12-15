@@ -65,6 +65,8 @@ STYLE_FAMILIES.pop("neigh_modify_style")
 
 # Commands that are style commands: the first arg selects a style from the family.
 STYLE_COMMANDS = {
+    "run_style": "integrate_style",
+    "min_style": "minimize_style",
     "pair_style": "pair_style",
     "bond_style": "bond_style",
     "angle_style": "angle_style",

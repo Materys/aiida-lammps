@@ -70,7 +70,13 @@ def main(code: orm.Code) -> orm.WorkChainNode:
             "parameters": orm.Dict({"commands": base_commands}),
             "metadata": {"options": {"resources": {"num_machines": 1}}},
         },
-        run_steps=orm.Int(1000),
+        md={
+            "steps": orm.Int(1000),
+            "algo": orm.Str("verlet"),
+            "integrator": orm.Str("nve"),
+            "integrator_constraints": orm.Dict({}),
+            "velocity": orm.Dict({"temp": 1.44, "seed": 87287}),
+        },
     )
     return node
 

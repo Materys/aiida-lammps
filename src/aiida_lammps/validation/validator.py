@@ -176,10 +176,17 @@ def validate_command_list(
             )
 
         if not denylist_overridden:
-            # enums at fixed positions
+            # enums at fixed positions only: positions before the keyword tail
+            # (min_args). Enums at/after the tail are keyword placeholders
+            # (e.g. `velocity ... create temp seed keyword ...`) and are left
+            # to keyword-level validation (LLV2-12).
             for pos_str, allowed in schema_entry.get("enums", {}).items():
                 pos = int(pos_str)
-                if pos < len(args) and args[pos] not in allowed:
+                if (
+                    pos < len(args)
+                    and pos < schema_entry["min_args"]
+                    and args[pos] not in allowed
+                ):
                     raise InputValidationError(
                         f"{where}: argument {pos} must be one of {allowed}, got {args[pos]!r}"
                     )

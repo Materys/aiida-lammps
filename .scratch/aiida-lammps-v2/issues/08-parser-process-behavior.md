@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # LLV2-08 — Parser & process behavior
 
@@ -12,3 +12,6 @@ Status: ready-for-agent
   walltime-killed run (400), minimize non-convergence (401/402); restart rewrite unit
   test. Depends on LLV2-03, LLV2-07. Final StructureData must reuse the input kinds (Kind objects, incl. `properties` on the fork) — test that kind properties survive.
 
+## Resolution
+
+v2 parser: generic lammps.out parse, 309 with partial results attached, 400 walltime, 401/402 minimize non-convergence; binary trajectory default, last dump primary (prefer .bin); write_data -> StructureData reusing input Kinds (properties survive, tested on fork+upstream); restart auto-rewrite read_data->read_restart + reset_timestep; restartfile output.

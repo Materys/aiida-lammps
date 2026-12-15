@@ -9,7 +9,7 @@
 - ML potential files are scanned at upload and re-scanned at calc time by the scan-only `potcheck` Rust scanner (native + wasm); MLIP files / `pair_style mliap unified` additionally require `allow_unsafe_potentials` (default False); a `deny` verdict is absolute.
 - `LammpsPotentialData` now carries only `pair_style`, `species`, `model_family`, `scan_verdict`.
 - New `LammpsBinaryTrajectory` data type (`lammps.binary_trajectory`): raw binary dump with chunked random access; binary is the default trajectory, legacy zip only for explicit non-`.bin` dumps.
-- `lammps.relax` / `lammps.md` remade flat on top of `lammps.base` (additive `lammps.commands`).
+- `lammps.relax` / `lammps.md` are standalone high-level templates on top of `lammps.base`: setup commands via `lammps.parameters.commands`, run configured through `relax.*` / `md.*` knobs (`md.algo`/`md.integrator`/`md.integrator_constraints`/`md.velocity`/`md.steps`) translated into appended `run_style`/`fix`/`velocity`/`run` commands.
 - Restarts auto-rewrite the command list (`read_data` -> `read_restart`, `reset_timestep`); v1-inherited exit codes (309/400/401/402) kept; mid-script failure attaches partial results.
 - Dependency pin: aiida-core fork `rikigigi/aiida-core @ da606c11a` (`Kind.properties`); degrades gracefully on upstream aiida-core 2.7.x. Python >= 3.10.
 - See `docs/source/topics/migration_v2.md` for the v1 -> v2 migration guide.
