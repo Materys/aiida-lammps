@@ -26,6 +26,7 @@ from dataclasses import dataclass
 import importlib.metadata
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 from aiida.common.exceptions import InputValidationError, ValidationError
@@ -273,13 +274,68 @@ def resolve_system(system: Any) -> SystemPreset:
     return preset
 
 
-def augment_commands(commands: Any, preset: SystemPreset) -> list[dict[str, Any]]:
+_WHOLE_PLACEHOLDER_RE = re.compile(r"^\{([a-z_][a-z_0-9]*)\}$")
+
+
+def resolve_injection_args(
+    args: tuple[str, ...], context: Mapping[str, Any] | None, preset_name: str
+) -> list[str]:
+    """Expand ``{placeholder}`` tokens in injection args against the runtime context.
+
+    A whole-arg placeholder ``{key}`` whose context value is a list/tuple expands
+    into multiple args (e.g. ``{species}`` -> one arg per element); any other
+    occurrence is replaced by the string form of the value. Unknown keys raise.
+    """
+    context = context or {}
+    out: list[str] = []
+    for arg in args:
+        whole = _WHOLE_PLACEHOLDER_RE.match(arg)
+        if whole:
+            key = whole.group(1)
+            if key not in context:
+                raise InputValidationError(
+                    f"system preset {preset_name!r}: injection arg {arg!r} needs context key "
+                    f"{key!r}, which is not provided; available: {sorted(context)}"
+                )
+            value = context[key]
+            if isinstance(value, (list, tuple)):
+                out.extend(str(v) for v in value)
+            else:
+                out.append(str(value))
+        elif "{" in arg:
+            flat = {
+                k: (
+                    " ".join(str(v) for v in val)
+                    if isinstance(val, (list, tuple))
+                    else str(val)
+                )
+                for k, val in context.items()
+            }
+            try:
+                out.append(arg.format(**flat))
+            except KeyError as exc:
+                raise InputValidationError(
+                    f"system preset {preset_name!r}: injection arg {arg!r} needs context key "
+                    f"{exc.args[0]!r}, which is not provided; available: {sorted(context)}"
+                ) from exc
+        else:
+            out.append(arg)
+    return out
+
+
+def augment_commands(
+    commands: Any, preset: SystemPreset, context: Mapping[str, Any] | None = None
+) -> list[dict[str, Any]]:
     """Inject the preset's commands into the setup prefix of the command list.
 
     Runs *before* :func:`~aiida_lammps.validation.validator.validate_command_list`
     so injected commands are themselves schema-checked, denylisted and
     sanitized. Injected commands are placed at the end of the leading setup
     prefix, so the auto-inserted ``read_data`` still lands after them.
+
+    ``context`` provides runtime values for ``{placeholder}`` tokens in the
+    injection args (see :func:`resolve_injection_args`), e.g.
+    ``{"potential_filename": "potential.dat", "species": ["H", "C"]}``.
 
     Conflict rules:
 
@@ -307,7 +363,10 @@ def augment_commands(commands: Any, preset: SystemPreset) -> list[dict[str, Any]
 
     injected: list[dict[str, Any]] = []
     for injection in preset.command_injections:
-        entry = {"command": injection.command, "args": list(injection.args)}
+        entry = {
+            "command": injection.command,
+            "args": resolve_injection_args(injection.args, context, preset.name),
+        }
         if any(e == entry for e in injected):
             continue  # duplicate injection within the preset itself
         existing = [e for e in normalized if e["command"] == injection.command]
@@ -325,3 +384,90 @@ def augment_commands(commands: Any, preset: SystemPreset) -> list[dict[str, Any]
         return normalized
     pos = _setup_prefix_len(normalized)
     return [*normalized[:pos], *injected, *normalized[pos:]]
+
+
+def _style_matches(style: str, rules: tuple[str, ...]) -> bool:
+    """A pair style matches a rule on equality or as a ``rule/...`` / ``rule ...`` prefix."""
+    return any(
+        style == rule or style.startswith((rule + "/", rule + " ")) for rule in rules
+    )
+
+
+def _pair_style_of(commands: list[dict[str, Any]], potential: Any) -> str | None:
+    """The pair style in effect: first ``pair_style`` command, else the potential's."""
+    for entry in commands:
+        if entry.get("command") == "pair_style" and entry.get("args"):
+            return entry["args"][0]
+    if potential is not None:
+        pair_style = getattr(potential, "pair_style", "") or ""
+        return pair_style.split()[0] if pair_style.split() else None
+    return None
+
+
+def validate_preset_inputs(
+    preset: SystemPreset,
+    system: Mapping[str, Any] | None,
+    structure: Any = None,
+    potential: Any = None,
+    commands: list[dict[str, Any]] | None = None,
+) -> None:
+    """Semantic preset checks against the actual calculation inputs.
+
+    Enforces the declarative constraints of the preset:
+
+    - ``requires_bonds``: the structure must carry a ``bonds`` named array;
+    - ``requires_typed``: the structure must carry a ``typing`` named array
+      (error message points at the ``lammps.typing`` calcfunction);
+    - ``is_mlip``: a ``potential`` input with ``is_mlip`` true is required;
+    - ``pair_style_allow`` / ``pair_style_deny``: checked against the effective
+      pair style (first ``pair_style`` command, else the potential's);
+    - ``validate_hook``: called as ``hook(preset, system, structure, potential,
+      commands)``; may return an error string, return None, or raise.
+
+    :raises InputValidationError: on any failed check.
+    """
+    commands = commands or []
+    if structure is not None:
+        arraynames = set(structure.get_arraynames())
+        if preset.requires_bonds and "bonds" not in arraynames:
+            raise InputValidationError(
+                f"system preset {preset.name!r} requires the structure to carry a 'bonds' "
+                "array (per-atom connectivity, 0-based index pairs); supply it on the "
+                "StructureData or choose a preset that does not need topology"
+            )
+        if preset.requires_typed and "typing" not in arraynames:
+            raise InputValidationError(
+                f"system preset {preset.name!r} requires a typed structure (a per-atom "
+                "'typing' array); run the 'lammps.typing' calcfunction first, or use the "
+                "lammps.base workchain which runs it automatically"
+            )
+    if preset.is_mlip:
+        if potential is None:
+            raise InputValidationError(
+                f"system preset {preset.name!r} requires a 'potential' input holding an "
+                "MLIP model file"
+            )
+        if not getattr(potential, "is_mlip", False):
+            raise InputValidationError(
+                f"system preset {preset.name!r} requires an MLIP potential "
+                f"(is_mlip true, e.g. pair_style mliap unified); got pair_style "
+                f"{getattr(potential, 'pair_style', '')!r}"
+            )
+    style = _pair_style_of(commands, potential)
+    if style is not None:
+        if preset.pair_style_deny and _style_matches(style, preset.pair_style_deny):
+            raise InputValidationError(
+                f"system preset {preset.name!r} forbids pair_style {style!r} "
+                f"(deny list: {list(preset.pair_style_deny)})"
+            )
+        if preset.pair_style_allow is not None and not _style_matches(
+            style, preset.pair_style_allow
+        ):
+            raise InputValidationError(
+                f"system preset {preset.name!r} requires pair_style in "
+                f"{list(preset.pair_style_allow)} but got {style!r}"
+            )
+    if preset.validate_hook is not None:
+        result = preset.validate_hook(preset, system, structure, potential, commands)
+        if isinstance(result, str) and result:
+            raise InputValidationError(result)

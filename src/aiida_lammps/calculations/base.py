@@ -30,7 +30,11 @@ from aiida_lammps.data.potential import (
     rescan_and_gate,
 )
 from aiida_lammps.parsers.utils import generate_lammps_structure
-from aiida_lammps.validation.presets import augment_commands, resolve_system
+from aiida_lammps.validation.presets import (
+    augment_commands,
+    resolve_system,
+    validate_preset_inputs,
+)
 from aiida_lammps.validation.renderer import (
     DEFAULT_STRUCTURE_FILENAME,
     ensure_default_dump,
@@ -50,6 +54,7 @@ from aiida_lammps.validation.validator import (
 INPUT_FILENAME = "input.in"
 STRUCTURE_FILENAME = DEFAULT_STRUCTURE_FILENAME
 POTENTIAL_FILENAME = "potential.dat"
+POTENTIAL_CONTROL_FILENAME = "potential_control.dat"
 OUTPUT_FILENAME = "lammps.out"
 LOG_FILENAME = "log.lammps"
 RESTART_FILENAME = "lammps.restart"
@@ -187,6 +192,14 @@ class LammpsBaseCalculation(CalcJob):
             "`pair_coeff` parameters (potential.dat is then not written).",
         )
         spec.input(
+            "potential_control",
+            valid_type=orm.SinglefileData,
+            required=False,
+            help="Optional second potential-related file, e.g. the ReaxFF control "
+            "file for the 'reactive' preset; written as potential_control.dat. "
+            "Requires the 'potential' input (the ffield file).",
+        )
+        spec.input(
             "parameters",
             valid_type=orm.Dict,
             validator=cls._validate_parameters,
@@ -320,11 +333,17 @@ class LammpsBaseCalculation(CalcJob):
         # command-list validation, so injected commands are schema-checked,
         # denylisted and sanitized like user commands
         system = value["system"].get_dict() if "system" in value else None
+        context = {
+            "structure_filename": STRUCTURE_FILENAME,
+            "potential_filename": POTENTIAL_FILENAME,
+            "control_filename": POTENTIAL_CONTROL_FILENAME,
+            "species": list(value["potential"].species) if "potential" in value else [],
+        }
         try:
             preset = resolve_system(system) if system is not None else None
             commands = parameters.get("commands")
             if preset is not None:
-                commands = augment_commands(commands, preset)
+                commands = augment_commands(commands, preset, context)
         except InputValidationError as exc:
             return str(exc)
         schema_version = resolve_schema_version(parameters, settings)
@@ -342,6 +361,17 @@ class LammpsBaseCalculation(CalcJob):
             try:
                 check_species(value["potential"], value["structure"])
             except ValidationError as exc:
+                return str(exc)
+        if preset is not None:
+            try:
+                validate_preset_inputs(
+                    preset,
+                    system,
+                    structure=value.get("structure"),
+                    potential=value.get("potential"),
+                    commands=commands,
+                )
+            except (InputValidationError, ValidationError) as exc:
                 return str(exc)
         has_pair_style = any(e.get("command") == "pair_style" for e in commands)
         if "potential" not in value and not has_pair_style:
@@ -369,7 +399,7 @@ class LammpsBaseCalculation(CalcJob):
         preset = resolve_system(system) if system is not None else None
         commands = parameters.get("commands")
         if preset is not None:
-            commands = augment_commands(commands, preset)
+            commands = augment_commands(commands, preset, self._preset_context())
         schema_version = resolve_schema_version(parameters, settings)
         schema = load_schema(schema_version)
         commands = validate_command_list(
@@ -379,6 +409,17 @@ class LammpsBaseCalculation(CalcJob):
             allow_unsafe_potentials=allow_unsafe_potentials,
         )
         return schema_version, commands
+
+    def _preset_context(self) -> dict[str, Any]:
+        """Runtime values for ``{placeholder}`` tokens in preset command injections."""
+        return {
+            "structure_filename": STRUCTURE_FILENAME,
+            "potential_filename": POTENTIAL_FILENAME,
+            "control_filename": POTENTIAL_CONTROL_FILENAME,
+            "species": list(self.inputs.potential.species)
+            if "potential" in self.inputs
+            else [],
+        }
 
     def _atom_style(self, commands: list[dict[str, Any]]) -> str:
         for entry in commands:
@@ -400,6 +441,21 @@ class LammpsBaseCalculation(CalcJob):
                 "No potential specified: pass a 'potential' input (potential "
                 "file, referenced e.g. via 'pair_coeff * * potential.dat') or add "
                 "a 'pair_style' command (with 'pair_coeff') to the command list"
+            )
+        if "potential_control" in self.inputs and "potential" not in self.inputs:
+            raise InputValidationError(
+                "'potential_control' was given but no 'potential' input; the control "
+                "file only makes sense together with a potential (ffield) file"
+            )
+        # preset semantic checks re-run at calc time (never trust validated-once state)
+        system = self.inputs.system.get_dict() if "system" in self.inputs else None
+        if system is not None:
+            validate_preset_inputs(
+                resolve_system(system),
+                system,
+                structure=self.inputs.structure,
+                potential=self.inputs.potential if "potential" in self.inputs else None,
+                commands=commands,
             )
         if "potential" in self.inputs:
             rescan_and_gate(
@@ -469,6 +525,9 @@ class LammpsBaseCalculation(CalcJob):
         if "potential" in self.inputs:
             with folder.open(POTENTIAL_FILENAME, "wb") as handle:
                 handle.write(self.inputs.potential.read_bytes())
+        if "potential_control" in self.inputs:
+            with folder.open(POTENTIAL_CONTROL_FILENAME, "wb") as handle:
+                handle.write(self.inputs.potential_control.read_bytes())
 
         # write the rendered input script
         with folder.open(INPUT_FILENAME, "w") as handle:
