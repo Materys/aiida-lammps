@@ -25,10 +25,13 @@ from __future__ import annotations
 
 from aiida import orm
 from aiida.common import AttributeDict
-from aiida.common.exceptions import NotExistent
 from aiida.engine import ToContext, WorkChain, append_, while_
 
 from aiida_lammps.calculations.base import RESTART_FILENAME
+from aiida_lammps.parsers.utils import (
+    last_write_data_name,
+    structure_output_for,
+)
 from aiida_lammps.validation.validator import default_schema_version, load_schema
 from aiida_lammps.workflows.base import LammpsBaseWorkChain
 
@@ -313,9 +316,13 @@ class LammpsRelaxWorkChain(WorkChain):
             self.report(
                 f"The underlying workchain<{workchain.pk}> failed with exit status {workchain.exit_status}"
             )
-        try:
-            structure = workchain.outputs.structure
-        except NotExistent:
+        write_data_name = last_write_data_name(self.ctx.commands)
+        structure = (
+            structure_output_for(write_data_name, workchain.outputs)
+            if write_data_name
+            else None
+        )
+        if structure is None:
             self.report(
                 f"The underlying workchain<{workchain.pk}> did not produce a structure output"
             )
