@@ -228,6 +228,21 @@ def generate_lammps_structure(
         )
     filestring += "\n"
 
+    # Atom Type Labels section, emitted only when every atom type carries a
+    # 'lammps_type' kind property (e.g. from the typing calcfunction), so that
+    # pair_coeff/bond_coeff etc. can use the force-field labels instead of ids
+    type_labels = {
+        type_key_id_map[key]: (
+            getattr(kind_by_type_key[key], "properties", {}) or {}
+        ).get("lammps_type")
+        for key in type_key_id_map
+    }
+    if all(label is not None for label in type_labels.values()):
+        filestring += "Atom Type Labels\n\n"
+        for type_id in sorted(type_labels):
+            filestring += f"{type_id} {type_labels[type_id]}\n"
+        filestring += "\n"
+
     if atom_style in ("atomic", "charge"):
         # legacy header without a style comment (byte-identical output)
         filestring += "Atoms\n\n"
