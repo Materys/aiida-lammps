@@ -47,3 +47,4 @@ docs/build
 docs/source/reference/api
 docs/source/apidocs
 tools/potcheck/target/
+src/aiida_lammps/potcheck/bin/

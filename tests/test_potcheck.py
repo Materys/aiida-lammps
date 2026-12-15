@@ -27,6 +27,17 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_find_binary():
+    import shutil
+
+    if not any(
+        [
+            os.environ.get("AIIDA_LAMMPS_POTCHECK_BIN"),
+            os.path.exists(potcheck._PACKAGE_BIN),
+            os.path.exists(potcheck._REPO_BIN),
+            shutil.which("cargo"),
+        ]
+    ):
+        pytest.skip("no potcheck binary and no cargo to build it")
     binary = potcheck.find_binary()
     assert os.path.exists(binary)
 

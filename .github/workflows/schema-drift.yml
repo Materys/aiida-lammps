@@ -2,7 +2,8 @@ name: Schema drift & potcheck
 
 # Re-scrapes the bundled LAMMPS command schema from the pinned LAMMPS release
 # and fails if it drifts from the bundled JSON; also builds and tests the
-# potcheck scanner crate (native + wasm).
+# potcheck scanner crate (native only; the wasm build belongs to the
+# platform upload worker, not this repo's CI).
 
 on:
   push:
@@ -40,23 +41,17 @@ jobs:
           EOF
 
   potcheck:
-    name: potcheck scanner (native + wasm)
+    name: potcheck scanner (native only)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4.2.2
+      - name: No prebuilt binary is tracked in git
+        run: test -z "$(git ls-files src/aiida_lammps/potcheck/bin)"
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
       - name: Native tests
         run: cargo test --manifest-path tools/potcheck/Cargo.toml
-      - name: Build native binary
+      - name: Build native binary (not wasm)
         run: cargo build --release --manifest-path tools/potcheck/Cargo.toml
-      - name: Build wasm
-        run: cargo build --release --target wasm32-unknown-unknown --manifest-path tools/potcheck/Cargo.toml
       - name: Generate fixtures
         run: python tools/potcheck/tests/make_fixtures.py
-      - name: Wasm smoke test under Node
-        run: |
-          node tools/potcheck/wasm_harness.mjs tools/potcheck/tests/fixtures/benign.pkl tools/potcheck/target/wasm32-unknown-unknown/release/potcheck.wasm
-          node tools/potcheck/wasm_harness.mjs tools/potcheck/tests/fixtures/malicious_posix_system.pkl tools/potcheck/target/wasm32-unknown-unknown/release/potcheck.wasm | grep -q '"verdict":"deny"'

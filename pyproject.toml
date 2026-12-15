@@ -119,9 +119,13 @@ setenv =
 allowlist_externals =
                     mkdir
                     rm
+                    cargo
 commands =
 	 mkdir -p {toxworkdir}/.aiida
 	 pip install --no-deps -e {toxinidir}
+	 # build the potcheck scanner's native binary after pip install (never wasm;
+	 # skipped gracefully when cargo is unavailable, potcheck tests then skip)
+	 -cargo build --release --manifest-path tools/potcheck/Cargo.toml
 	 pip install {env:AIIDA_CORE_SPEC} pytest pgtest "numpy" "jsonschema>=4.18" "packaging" "python-dateutil" "importlib_resources" pytest-timeout
 	 pytest --lammps-exec lmp_serial {posargs}
 	 rm -r {toxworkdir}/.aiida

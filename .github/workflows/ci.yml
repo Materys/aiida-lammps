@@ -83,6 +83,12 @@ jobs:
       - name: install lammps
         run: conda install -y lammps==${{ matrix.lammps-version }}
 
+      - name: No prebuilt potcheck binary is tracked in git
+        run: test -z "$(git ls-files src/aiida_lammps/potcheck/bin)"
+
+      - name: Install Rust (native potcheck build, no wasm)
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install `jpeg` package
         if: matrix.lammps-version == '2021.09.29'
         run: conda install -c conda-forge jpeg
