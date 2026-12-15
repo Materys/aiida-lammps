@@ -1,0 +1,16 @@
+{
+  "name": "rigid/CG",
+  "description": "Rigid-body / coarse-grained run (LAMMPS atom_style molecular). The structure must carry a 'bonds' array: molecule IDs are inferred from it (connected components, 1-based) and rendered into the 'Atoms # molecular' section of structure.dat, together with the Bonds section. The preset injects 'atom_style molecular' and one 'fix aiida_rigid {system_constraints} rigid molecule' command: bodystyle 'molecule' makes LAMMPS treat every molecule ID in the target group as one rigid body (see LAMMPS fix_rigid doc / examples/rigid/in.rigid.molecule: 'fix 1 all rigid molecule'). The optional field 'constraints' is a list of LAMMPS group IDs the rigid fix applies to, default ['all'] (group 'all'); lammps.base flattens it into the injection context key {system_constraints}, so the default injection renders 'fix aiida_rigid all rigid molecule'. Any LAMMPS-offered single-file pair potential is allowed (pair_style_allow null), e.g. an LJ potential node; MLIP potentials remain gated by the usual allow_unsafe_potentials scan. Missing 'bonds' array -> InputValidationError naming the array.",
+  "required_fields": [],
+  "optional_fields": ["constraints"],
+  "atom_style": "molecular",
+  "pair_style_allow": null,
+  "pair_style_deny": [],
+  "is_mlip": false,
+  "requires_bonds": true,
+  "requires_typed": false,
+  "command_injections": [
+    {"command": "atom_style", "args": ["molecular"]},
+    {"command": "fix", "args": ["aiida_rigid", "{system_constraints}", "rigid", "molecule"]}
+  ]
+}
