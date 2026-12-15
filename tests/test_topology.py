@@ -142,7 +142,7 @@ def test_water_ethanol_box_molecule_ids(aiida_profile):
     bonds = water_bonds(0) + water_bonds(3) + ethanol_bonds(6)
     structure = make_structure(atoms, bonds=bonds)
     inference = topology.infer_molecules(structure)
-    assert inference.molecule_ids.tolist() == [0, 0, 0, 1, 1, 1] + [2] * 9
+    assert inference.molecule_ids.tolist() == [1, 1, 1, 2, 2, 2] + [3] * 9
     assert (
         topology.get_molecule_ids(structure).tolist() == inference.molecule_ids.tolist()
     )
@@ -158,7 +158,7 @@ def test_isolated_atoms_get_own_molecule_id(aiida_profile):
     atoms = [*water_atoms([1.0, 1.0, 1.0]), ([8.0, 8.0, 8.0], "Na")]
     structure = make_structure(atoms, bonds=water_bonds(0))
     inference = topology.infer_molecules(structure)
-    assert inference.molecule_ids.tolist() == [0, 0, 0, 1]
+    assert inference.molecule_ids.tolist() == [1, 1, 1, 2]
 
 
 def test_molecule_crossing_periodic_boundary_is_one_component_and_unwrapped(
@@ -168,7 +168,7 @@ def test_molecule_crossing_periodic_boundary_is_one_component_and_unwrapped(
     atoms = [([0.2, 5.0, 5.0], "O"), ([9.9, 5.0, 5.0], "H"), ([0.5, 5.0, 5.0], "H")]
     structure = make_structure(atoms, bonds=[[0, 1], [0, 2]])
     inference = topology.infer_molecules(structure)
-    assert inference.molecule_ids.tolist() == [0, 0, 0]
+    assert inference.molecule_ids.tolist() == [1, 1, 1]
     unwrapped = inference.unwrapped_positions
     # the boundary-crossing H is unwrapped next to the O, not at x=9.9
     np.testing.assert_allclose(unwrapped[1], [-0.1, 5.0, 5.0], atol=1e-12)
@@ -185,7 +185,7 @@ def test_non_periodic_direction_is_not_wrapped(aiida_profile):
     atoms = [([0.2, 5.0, 0.2], "O"), ([0.2, 5.0, 9.9], "H")]
     structure = make_structure(atoms, bonds=[[0, 1]], pbc=(True, True, False))
     inference = topology.infer_molecules(structure)
-    assert inference.molecule_ids.tolist() == [0, 0]
+    assert inference.molecule_ids.tolist() == [1, 1]
     np.testing.assert_allclose(
         inference.unwrapped_positions[1], [0.2, 5.0, 9.9], atol=1e-12
     )
@@ -199,11 +199,11 @@ def test_bonds_one_based_accepted_when_unambiguous(aiida_profile):
     assert (
         topology.get_molecule_ids(one_based).tolist()
         == topology.get_molecule_ids(zero_based).tolist()
-        == [0, 0, 0]
+        == [1, 1, 1]
     )
     # ambiguous input (all indices < n_atoms) is 0-based: atoms 1 and 2 bond, atom 0 isolated
     ambiguous = make_structure(atoms, bonds=[[1, 2]])
-    assert topology.get_molecule_ids(ambiguous).tolist() == [0, 1, 1]
+    assert topology.get_molecule_ids(ambiguous).tolist() == [1, 2, 2]
 
 
 def test_invalid_bonds_raise(aiida_profile):
@@ -242,7 +242,7 @@ def test_identical_chains_single_category_with_valid_mappings(aiida_profile):
     structure = make_structure(atoms, bonds=bonds)
     inference = topology.infer_molecules(structure)
     assert inference.molecule_ids.tolist() == [
-        m for m in range(n_chains) for _ in range(n_carbons)
+        m for m in range(1, n_chains + 1) for _ in range(n_carbons)
     ]
     grouping = topology.group_molecules_by_similarity(structure, inference)
     assert grouping.category_ids.tolist() == [0, 0, 0]

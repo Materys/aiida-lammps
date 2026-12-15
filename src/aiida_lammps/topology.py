@@ -19,7 +19,7 @@ bond list whose indices all lie below ``n_atoms`` is always interpreted
 
 Outputs
 -------
-:func:`infer_molecules` returns per-atom ``molecule_ids`` (0-based, contiguous
+:func:`infer_molecules` returns per-atom ``molecule_ids`` (1-based, contiguous
 connected-component labels under the minimum-image convention; a structure
 without a ``bonds`` array gets all zeros and no error) together with the
 minimum-image-unwrapped positions of each molecule.
@@ -51,8 +51,9 @@ DEFAULT_BOND_ORDER = 1.0
 class MoleculeInference:
     """Result of :func:`infer_molecules`.
 
-    :param molecule_ids: ``(N,)`` int array, per-atom molecule id (0-based,
-        contiguous). All zeros when the structure has no ``bonds`` array.
+    :param molecule_ids: ``(N,)`` int array, per-atom molecule id (1-based,
+        contiguous, LAMMPS data-file convention; 0 = no molecule). All zeros
+        when the structure has no ``bonds`` array.
     :param components: tuple of ``(size,)`` int arrays, the atom indices of
         each molecule, ordered by molecule id.
     :param unwrapped_positions: ``(N, 3)`` float array, positions unwrapped per
@@ -229,10 +230,11 @@ def infer_molecules(structure) -> MoleculeInference:
     """Infer molecules from the ``bonds`` array of a StructureData.
 
     Connected components of the bond graph give the per-atom ``molecule_ids``
-    (0-based, contiguous, assigned by smallest atom index). Each component is
+    (1-based and contiguous, assigned by smallest atom index, matching the LAMMPS
+    data-file convention where 0 means "no molecule"). Each component is
     unwrapped with the minimum-image convention along its bonds using
     ``structure.cell``/``structure.pbc``. A structure without a ``bonds`` array
-    yields all-zero molecule ids and no error.
+    yields all-zero molecule ids (no molecule) and no error.
     """
     n_atoms = len(structure.sites)
     positions = _positions(structure)
@@ -250,7 +252,9 @@ def infer_molecules(structure) -> MoleculeInference:
     components = _components(bonds, n_atoms)
     molecule_ids = np.empty(n_atoms, dtype=np.int64)
     for mol_id, members in enumerate(components):
-        molecule_ids[members] = mol_id
+        molecule_ids[members] = (
+            mol_id + 1
+        )  # LAMMPS data-file convention: 1-based, 0 = none
     unwrapped = _unwrap(positions, structure.cell, structure.pbc, components, bonds)
     return MoleculeInference(
         molecule_ids=molecule_ids,
