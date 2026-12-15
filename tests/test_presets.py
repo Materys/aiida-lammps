@@ -622,3 +622,24 @@ def test_augment_commands_context_placeholders():
     assert out[1] == {"command": "log", "args": ["run_potential.dat.log"]}
     with pytest.raises(InputValidationError, match="not provided"):
         augment_commands([], preset, {"potential_filename": "potential.dat"})
+
+
+def test_validate_hook_dotted_path_resolved():
+    preset = SystemPreset.from_spec(
+        "dotted", {"name": "dotted", "validate": "tests.test_presets:_hook_ok"}
+    )
+    assert callable(preset.validate_hook)
+    validate_preset_inputs(preset, None)
+
+
+def _hook_ok(preset, system, structure, potential, commands):
+    return None
+
+
+def test_system_fields_become_context_keys():
+    from aiida_lammps.calculations.base import _system_context_fields
+
+    ctx = _system_context_fields(
+        {"preset": "rigid", "constraints": ["all"], "n": 2, "skip": {"x": 1}}
+    )
+    assert ctx == {"system_constraints": ["all"], "system_n": 2}
