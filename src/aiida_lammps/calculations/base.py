@@ -7,6 +7,12 @@ denylisted (opt-out: ``allow_unsafe_commands``), MLIP potentials are gated
 (opt-in: ``allow_unsafe_potentials`` + passing scan), and every filename arg
 is sanitized against the CWE-78 popen injection. ``lammps.raw`` exists as a gated
 escape hatch (see ``calculations/raw.py``).
+
+An optional ``system`` Dict input selects a *system preset* (bundled declarative
+presets plus the ``aiida_lammps.system_presets`` entry-point group, see
+``validation/presets/``): the preset's fields are validated and its commands are
+injected into the setup prefix before command-list validation. Omitting
+``system`` keeps the behavior of a plain command-list run exactly.
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ from aiida_lammps.data.potential import (
     rescan_and_gate,
 )
 from aiida_lammps.parsers.utils import generate_lammps_structure
+from aiida_lammps.validation.presets import augment_commands, resolve_system
 from aiida_lammps.validation.renderer import (
     DEFAULT_STRUCTURE_FILENAME,
     ensure_default_dump,
@@ -194,6 +201,18 @@ class LammpsBaseCalculation(CalcJob):
             "'additional_cmdline_params', 'additional_retrieve_list', 'dump_every'",
         )
         spec.input(
+            "system",
+            valid_type=orm.Dict,
+            required=False,
+            validator=cls._validate_system,
+            help="Optional system preset, e.g. {'preset': 'atomic'} plus per-preset "
+            "fields. The preset is resolved against the preset registry (bundled "
+            "presets plus the 'aiida_lammps.system_presets' entry-point group); "
+            "unknown presets/fields are rejected and the preset's command "
+            "injections are applied before command-list validation. Omitting it "
+            "keeps the previous behavior exactly.",
+        )
+        spec.input(
             "allow_unsafe_commands",
             valid_type=orm.Bool,
             default=lambda: orm.Bool(False),
@@ -266,8 +285,27 @@ class LammpsBaseCalculation(CalcJob):
         return None
 
     @classmethod
+    def _validate_system(cls, value, ctx) -> str | None:
+        """Structural check of the optional ``system`` Dict (full preset resolution
+        runs in the namespace validator and again in prepare_for_submission)."""
+        if not value:
+            return None
+        system = value.get_dict()
+        if not isinstance(system, dict) or "preset" not in system:
+            return (
+                "'system' must be a dict containing a 'preset' key, "
+                "e.g. {'preset': 'atomic'}"
+            )
+        if not isinstance(system["preset"], str) or not system["preset"]:
+            return (
+                f"Invalid 'preset' in 'system', should be a non-empty string but "
+                f"got: {system['preset']!r}"
+            )
+        return None
+
+    @classmethod
     def _validate_inputs(cls, value, ctx) -> str | None:
-        """Namespace-level validation: schema + denylist + sanitization + species."""
+        """Namespace-level validation: system preset + schema + denylist + sanitization + species."""
         if "parameters" not in value:
             return None
         parameters = value["parameters"].get_dict()
@@ -278,11 +316,22 @@ class LammpsBaseCalculation(CalcJob):
         allow_unsafe_potentials = bool(
             value.get("allow_unsafe_potentials", orm.Bool(False)).value
         )
+        # system preset: resolve + field validation + command injection BEFORE
+        # command-list validation, so injected commands are schema-checked,
+        # denylisted and sanitized like user commands
+        system = value["system"].get_dict() if "system" in value else None
+        try:
+            preset = resolve_system(system) if system is not None else None
+            commands = parameters.get("commands")
+            if preset is not None:
+                commands = augment_commands(commands, preset)
+        except InputValidationError as exc:
+            return str(exc)
         schema_version = resolve_schema_version(parameters, settings)
         schema = load_schema(schema_version)
         try:
-            validate_command_list(
-                parameters.get("commands"),
+            commands = validate_command_list(
+                commands,
                 schema,
                 allow_unsafe_commands=allow_unsafe_commands,
                 allow_unsafe_potentials=allow_unsafe_potentials,
@@ -294,7 +343,6 @@ class LammpsBaseCalculation(CalcJob):
                 check_species(value["potential"], value["structure"])
             except ValidationError as exc:
                 return str(exc)
-        commands = parameters.get("commands") or []
         has_pair_style = any(e.get("command") == "pair_style" for e in commands)
         if "potential" not in value and not has_pair_style:
             return (
@@ -307,15 +355,25 @@ class LammpsBaseCalculation(CalcJob):
     # ------------------------------------------------------------------ preparation
 
     def _get_commands(self) -> tuple[str, list[dict[str, Any]]]:
-        """Validate and normalize the command list; returns (schema_version, commands)."""
+        """Validate and normalize the command list; returns (schema_version, commands).
+
+        The optional ``system`` preset is resolved and its command injections are
+        applied BEFORE validation (same pipeline as the namespace validator), so
+        injected commands are schema-checked, denylisted and sanitized too.
+        """
         parameters = self.inputs.parameters.get_dict()
         settings = self.inputs.settings.get_dict() if "settings" in self.inputs else {}
         allow_unsafe_commands = bool(self.inputs.allow_unsafe_commands.value)
         allow_unsafe_potentials = bool(self.inputs.allow_unsafe_potentials.value)
+        system = self.inputs.system.get_dict() if "system" in self.inputs else None
+        preset = resolve_system(system) if system is not None else None
+        commands = parameters.get("commands")
+        if preset is not None:
+            commands = augment_commands(commands, preset)
         schema_version = resolve_schema_version(parameters, settings)
         schema = load_schema(schema_version)
         commands = validate_command_list(
-            parameters.get("commands"),
+            commands,
             schema,
             allow_unsafe_commands=allow_unsafe_commands,
             allow_unsafe_potentials=allow_unsafe_potentials,
