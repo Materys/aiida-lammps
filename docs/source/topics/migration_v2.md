@@ -117,17 +117,32 @@ with the same read API shape. Dump column names are stored as node attributes
 ## 6. Workflows
 
 ```python
-# v2: flat on lammps.base — pass base commands via lammps.parameters.commands
+# v2: lammps.base stays the low-level building block; relax/md are standalone
+# high-level templates — pass the setup commands via lammps.parameters.commands
+# and configure the run through the relax.* / md.* knobs, which the workchain
+# translates into appended commands.
 run_get_node(LammpsRelaxWorkChain,
     lammps={"code": code, "structure": s, "potential": pot,
              "parameters": orm.Dict({"commands": base_commands}),
              "metadata": {"options": {"resources": {"num_machines": 1}}}},
-    etol=orm.Float(1e-6), ftol=orm.Float(1e-6), maxiter=orm.Int(1000), maxeval=orm.Int(10000))
+    relax={"etol": orm.Float(1e-6), "ftol": orm.Float(1e-6),
+           "maxiter": orm.Int(1000), "maxeval": orm.Int(10000)})
+
+run_get_node(LammpsMDWorkChain,
+    lammps={"code": code, "structure": s, "potential": pot,
+             "parameters": orm.Dict({"commands": base_commands}), ...},
+    md={"steps": orm.Int(1000), "algo": orm.Str("verlet"),          # -> run_style verlet
+        "integrator": orm.Str("npt"),                                # -> fix aiida_md all npt ...
+        "integrator_constraints": orm.Dict({"temp": [300, 300, 100], "iso": [0.0, 0.0, 1000]}),
+        "velocity": orm.Dict({"temp": 300, "seed": 87287})})         # -> velocity all create ...
 ```
 
-`lammps.relax` appends `minimize` + `write_restart` (convergence loop with
-auto-restart); `lammps.md` appends the templated `run` command. Both expose
-`lammps.allow_unsafe_commands` / `lammps.allow_unsafe_potentials`.
+`lammps.relax` appends `minimize <etol> <ftol> <maxiter> <maxeval>` +
+`write_restart` (convergence loop with auto-restart). `lammps.md` appends
+`run_style`/`fix`/`velocity`/`run` from the `md.*` knobs (each only if not
+already in the command list; `md.algo`/`md.integrator` are validated against
+the bundled schema). Both expose `lammps.allow_unsafe_commands` /
+`lammps.allow_unsafe_potentials`.
 
 ## 7. Dependency pin
 

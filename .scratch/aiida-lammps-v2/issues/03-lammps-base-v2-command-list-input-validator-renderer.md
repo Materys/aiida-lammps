@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # LLV2-03 — `lammps.base` v2: command-list input, validator, renderer
 
@@ -18,3 +18,6 @@ Status: ready-for-agent
   `/tmp/lmpsec` rejected by filename rules); schema_version precedence test. Depends on
   LLV2-02.
 
+## Resolution
+
+lammps.base v2: parameters.commands ordered list validated (schema_version via settings precedence, arity/enums/styles, denylist, sanitization), renderer emits input.in with golden diff tests; auto read_data + default .bin dump before first run; lammps.raw evicted; allow_unsafe_commands/allow_unsafe_potentials Bool inputs.

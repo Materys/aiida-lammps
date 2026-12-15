@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # LLV2-06 — `LammpsPotentialData` + scan gating
 
@@ -16,3 +16,6 @@ Status: ready-for-agent
   malicious file → calc-time re-scan rejects; species mismatch rejects. Depends on
   LLV2-03, LLV2-05.
 
+## Resolution
+
+LammpsPotentialData v2 carries only pair_style/species/model_family/scan_verdict; factory scans at creation; calc-time re-scan always runs (forged verdict rejected); mliap/MLIP needs allow_unsafe_potentials + allow verdict, deny absolute; species check via kind.properties (getattr degrade); optional preflight_run0 setting (off by default).

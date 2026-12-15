@@ -54,10 +54,12 @@ def main(code: orm.Code) -> orm.WorkChainNode:
             "parameters": orm.Dict({"commands": base_commands}),
             "metadata": {"options": {"resources": {"num_machines": 1}}},
         },
-        etol=orm.Float(1.0e-6),
-        ftol=orm.Float(1.0e-6),
-        maxiter=orm.Int(1000),
-        maxeval=orm.Int(10000),
+        relax={
+            "etol": orm.Float(1.0e-6),
+            "ftol": orm.Float(1.0e-6),
+            "maxiter": orm.Int(1000),
+            "maxeval": orm.Int(10000),
+        },
     )
     return node
 

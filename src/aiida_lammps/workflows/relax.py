@@ -1,9 +1,13 @@
-"""v2 ``lammps.relax`` workchain: flat on top of ``lammps.base``.
+"""v2 ``lammps.relax`` workchain: standalone relaxation template on ``lammps.base``.
 
-Additive interface: the user passes the base command list via
-``lammps.parameters.commands``; the workchain appends ``minimize`` and a
-``write_restart`` so the convergence loop can resume after a walltime kill.
-Both ``allow_unsafe_*`` inputs are exposed unchanged through ``lammps.*``.
+``lammps.base`` stays the low-level building block (ordered command list);
+this workchain is the high-level relax block: the user passes the setup part of
+the script via ``lammps.parameters.commands`` (units, atom_style, pair_style,
+pair_coeff, dump, displace_atoms, ...) and the high-level convergence knobs
+under ``relax.*``. The workchain appends ``minimize <etol> <ftol> <maxiter>
+<maxeval>`` and ``write_restart lammps.restart`` so the convergence loop can
+resume after a walltime kill (the calc auto-rewrites the command list on
+restart). Both ``allow_unsafe_*`` inputs are exposed unchanged via ``lammps.*``.
 """
 
 from __future__ import annotations
@@ -21,26 +25,27 @@ class LammpsRelaxWorkChain(LammpsBaseWorkChain):
     @classmethod
     def define(cls, spec):
         super().define(spec)
+        # high-level relax knobs
         spec.input(
-            "etol",
+            "relax.etol",
             valid_type=orm.Float,
             default=lambda: orm.Float(1.0e-6),
-            help="Energy tolerance for the minimize command",
+            help="Energy tolerance for the appended `minimize` command",
         )
         spec.input(
-            "ftol",
+            "relax.ftol",
             valid_type=orm.Float,
             default=lambda: orm.Float(1.0e-6),
-            help="Force tolerance for the minimize command",
+            help="Force tolerance for the appended `minimize` command",
         )
         spec.input(
-            "maxiter",
+            "relax.maxiter",
             valid_type=orm.Int,
             default=lambda: orm.Int(1000),
             help="Maximum number of minimization iterations",
         )
         spec.input(
-            "maxeval",
+            "relax.maxeval",
             valid_type=orm.Int,
             default=lambda: orm.Int(10000),
             help="Maximum number of force/energy evaluations",
@@ -55,24 +60,20 @@ class LammpsRelaxWorkChain(LammpsBaseWorkChain):
         """Append ``minimize`` + ``write_restart`` to the base command list."""
         super().setup()
         parameters = self.ctx.inputs.parameters.get_dict()
-        commands = list(parameters.get("commands", []))
-        if not any(
-            c.get("command") == "minimize" for c in commands if isinstance(c, dict)
-        ):
+        commands = [c for c in parameters.get("commands", []) if isinstance(c, dict)]
+        if not any(c.get("command") == "minimize" for c in commands):
             commands.append(
                 {
                     "command": "minimize",
                     "args": [
-                        str(self.inputs.etol.value),
-                        str(self.inputs.ftol.value),
-                        str(self.inputs.maxiter.value),
-                        str(self.inputs.maxeval.value),
+                        str(self.inputs.relax.etol.value),
+                        str(self.inputs.relax.ftol.value),
+                        str(self.inputs.relax.maxiter.value),
+                        str(self.inputs.relax.maxeval.value),
                     ],
                 }
             )
-        if not any(
-            c.get("command") == "write_restart" for c in commands if isinstance(c, dict)
-        ):
+        if not any(c.get("command") == "write_restart" for c in commands):
             commands.append({"command": "write_restart", "args": [RESTART_FILENAME]})
         parameters["commands"] = commands
         self.ctx.inputs.parameters = orm.Dict(parameters)

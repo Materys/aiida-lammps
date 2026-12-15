@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # LLV2-05 — potcheck scanner crate (scan-only; conversion removed)
 
@@ -13,3 +13,6 @@ Status: ready-for-agent
 - **Acceptance**: 6/6 existing host tests pass; wasm under Node/wasmtime: benign pickle
   → `allow`, `posix.system` payload → `deny` and not executed. No conversion code.
 
+## Resolution
+
+potcheck crate moved to tools/potcheck (scan-only pickle VM, zip/safetensors/text, auto pair_style/species/model_family), potconv removed; native binary shipped at src/aiida_lammps/potcheck/bin/potcheck + wasm32 build; 8/8 cargo tests, wasm harness benign->allow / posix.system->deny under Node; python binding aiida_lammps.potcheck.

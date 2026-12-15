@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # LLV2-07 — `LammpsBinaryTrajectory` data type
 
@@ -15,3 +15,6 @@ Status: ready-for-agent
   `/home/seba/Projects/lammps/build-min/lmp`; chunked read equals full read; corrupt
  /truncated file raises cleanly. Depends on LLV2-03.
 
+## Resolution
+
+LammpsBinaryTrajectory (entry point lammps.binary_trajectory): raw .bin in repository, attributes field_names/aliases/magic/revision/endian/number_steps/time_steps/step_offsets; get_step/get_step_header/get_headers/iter_steps/iter_step_data; bounds-checked vs file size; round-trip vs real lmp dump, chunked==full, corrupt raises cleanly.

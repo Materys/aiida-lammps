@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # LLV2-11 — Docs & migration guide
 
@@ -8,3 +8,7 @@ Status: ready-for-agent
   with example conversions (§6, §11).
 - **Acceptance**: every v1 example in the docs has a v2 counterpart; release notes list
   the breaking changes. Depends on LLV2-03, LLV2-09.
+
+## Resolution
+
+docs/source/topics/migration_v2.md migration guide, v2 examples (base/restart-file/restart-folder/relax/md), raw evicted pointers, CHANGELOG v2.0.0 breaking-change list.
