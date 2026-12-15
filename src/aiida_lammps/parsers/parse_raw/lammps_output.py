@@ -119,12 +119,23 @@ def parse_outputfile(
         ):
             end_found = True
         if header_line_position > 0 and index != header_line_position and not end_found:
-            _data.append([ast.literal_eval(entry) for entry in line.split()])
+            _data.append([_to_float(entry) for entry in line.split()])
     _data = np.asarray(_data)
+    if _data.ndim == 1:
+        _data = _data.reshape(1, -1) if _data.size else np.empty((0, len(header_line)))
     for index, entry in enumerate(header_line):
         parsed_data[entry] = _data[:, index].tolist()
 
     return {"time_dependent": parsed_data, "global": global_parsed_data}
+
+
+def _to_float(entry: str) -> float:
+    """Parse a thermo-table value; float() also accepts nan/inf/-nan which
+    ast.literal_eval rejects on Python >= 3.12."""
+    try:
+        return float(entry)
+    except ValueError:
+        return float("nan")
 
 
 def _calculate_energy_tolerance(line: str) -> float:

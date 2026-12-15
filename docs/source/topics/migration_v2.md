@@ -126,7 +126,13 @@ run_get_node(LammpsRelaxWorkChain,
              "parameters": orm.Dict({"commands": base_commands}),
              "metadata": {"options": {"resources": {"num_machines": 1}}}},
     relax={"etol": orm.Float(1e-6), "ftol": orm.Float(1e-6),
-           "maxiter": orm.Int(1000), "maxeval": orm.Int(10000)})
+           "maxiter": orm.Int(1000), "maxeval": orm.Int(10000),
+           # optional variable-cell (meta-convergence) relax, as in v1:
+           "volume": orm.Bool(True),
+           "target_pressure": orm.Dict({"iso": 0.0}),
+           "max_volume_change": orm.Float(0.05),      # vmax for fix box/relax
+           "max_meta_convergence_iterations": orm.Int(5),
+           "volume_convergence": orm.Float(0.01)})
 
 run_get_node(LammpsMDWorkChain,
     lammps={"code": code, "structure": s, "potential": pot,
@@ -138,7 +144,13 @@ run_get_node(LammpsMDWorkChain,
 ```
 
 `lammps.relax` appends `minimize <etol> <ftol> <maxiter> <maxeval>` +
-`write_restart` (convergence loop with auto-restart). `lammps.md` appends
+`write_restart` + `write_data` (convergence loop with auto-restart). With
+`relax.volume=True` it appends `fix box/relax` (from `relax.volume`/`relax.shape`/
+`relax.target_pressure`/`relax.max_volume_change`/`relax.nreset`) and runs the
+v1-style **meta-convergence** loop: one `lammps.base` workchain per iteration,
+comparing the cell volume between iterations until the relative difference is
+below `relax.volume_convergence` (or `relax.max_meta_convergence_iterations`
+is reached). `lammps.md` appends
 `run_style`/`fix`/`velocity`/`run` from the `md.*` knobs (each only if not
 already in the command list; `md.algo`/`md.integrator` are validated against
 the bundled schema). Both expose `lammps.allow_unsafe_commands` /

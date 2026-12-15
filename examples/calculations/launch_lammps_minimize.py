@@ -59,6 +59,15 @@ def main(code: orm.Code) -> orm.WorkChainNode:
             "ftol": orm.Float(1.0e-6),
             "maxiter": orm.Int(1000),
             "maxeval": orm.Int(10000),
+            # optional variable-cell relax (v1 meta-convergence): adds
+            # `fix aiida_box all box/relax iso 0.0 vmax 0.05` and loops one
+            # lammps.base run per meta iteration until the cell volume
+            # converges (relative change < volume_convergence)
+            "volume": orm.Bool(True),
+            "target_pressure": orm.Dict({"iso": 0.0}),
+            "max_volume_change": orm.Float(0.05),
+            "max_meta_convergence_iterations": orm.Int(5),
+            "volume_convergence": orm.Float(0.01),
         },
     )
     return node

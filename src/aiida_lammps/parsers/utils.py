@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-import re
 
 from aiida import orm
 import numpy as np
@@ -148,6 +147,7 @@ def parse_lammps_data_file(
     masses: dict[int, float] = {}
     atoms: list[tuple[int, list[float]]] = []
     section = None
+    atom_style = "atomic"
     i = 0
     while i < len(lines):
         line = lines[i].strip()
@@ -166,21 +166,31 @@ def parse_lammps_data_file(
             box[4], box[5] = float(parts[0]), float(parts[1])
         elif len(parts) >= 6 and parts[3:] == ["xy", "xz", "yz"]:
             tilt = [float(parts[0]), float(parts[1]), float(parts[2])]
-        elif line == "Masses":
+        elif parts[0] == "Masses":
             section = "masses"
-        elif line == "Atoms":
+        elif parts[0] == "Atoms":
+            # write_data emits "Atoms # atomic" (with a style comment)
             section = "atoms"
-        elif (
-            re.match(r"^[A-Z][a-z]?$", line)
-            or line.endswith("Coeffs")
-            or "section" in line.lower()
-        ):
+            if len(parts) >= 3 and parts[1] == "#":
+                atom_style = parts[2]
+        elif line and line[0].isupper() and not parts[0][0].isdigit():
+            # any other capitalized non-numeric line is a section header
+            # (Velocities, Pair Coeffs # ..., Bond Coeffs, ...)
             section = None
         elif section == "masses" and len(parts) >= 2:
             masses[int(parts[0])] = float(parts[1])
         elif section == "atoms" and len(parts) >= 5:
             type_id = int(parts[1])
-            coords = [float(v) for v in parts[-3:]]
+            # write_data appends image flags (nx ny nz) as three trailing
+            # integers; the expected field count depends on the atom style
+            # (atomic: id type x y z, charge: id type q x y z)
+            expected = 6 if atom_style == "charge" else 5
+            fields = len(parts)
+            if fields >= expected + 3 and all(
+                v.lstrip("+-").isdigit() for v in parts[-3:]
+            ):
+                fields = expected
+            coords = [float(v) for v in parts[fields - 3 : fields]]
             atoms.append((type_id, coords))
         i += 1
 
@@ -213,7 +223,11 @@ def parse_lammps_data_file(
     structure = orm.StructureData(cell=cell)
     for kind in input_structure.kinds:
         structure.append_kind(kind)
+    # the box may not be origin-aligned (e.g. after box/relax); shift the
+    # parsed cartesian coordinates so they are relative to the cell origin
+    origin = [box[0], box[2], box[4]]
     for type_id, coords in atoms:
+        coords = [c - o for c, o in zip(coords, origin)]
         if not 1 <= type_id <= len(kind_order):
             raise ValueError(
                 f"Atom type id {type_id} out of range (1..{len(kind_order)}) in data file"
