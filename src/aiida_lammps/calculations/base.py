@@ -58,30 +58,14 @@ def define_calc_outputs(spec) -> None:
         help="Data extracted from the LAMMPS output file",
     )
     spec.output(
-        "trajectory",
-        valid_type=orm.Data,
-        required=False,
-        help="Primary trajectory (binary by default; legacy zip for explicit text dumps)",
-    )
-    spec.output(
         "time_dependent_computes",
         valid_type=orm.ArrayData,
         required=False,
         help="Time-dependent compute arrays parsed from lammps.out",
     )
-    spec.output(
-        "restartfile",
-        valid_type=orm.SinglefileData,
-        required=False,
-        help="Restartfile produced by the run, if any (first write_restart/restart)",
-    )
-    spec.output(
-        "structure",
-        valid_type=orm.StructureData,
-        required=False,
-        help="Final structure, if a write_data command is present (last write_data)",
-    )
-    # dynamic namespaces: one entry per generated file of each kind
+    # dynamic namespaces: one entry per generated file of each kind -- the
+    # key IS the name/id (dump id / sanitized filename), no duplicate singular
+    # outputs (a node can carry only one CREATE link)
     spec.output_namespace(
         "trajectories",
         valid_type=orm.Data,

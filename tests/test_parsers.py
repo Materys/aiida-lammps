@@ -78,8 +78,8 @@ def test_parse_ok_binary_trajectory(aiida_profile, aiida_localhost):
     result, outputs = _run_parser(node)
     assert result is None
     assert "results" in outputs
-    assert "trajectory" in outputs
-    traj = outputs["trajectory"]
+    assert "trajectories.d1" in outputs
+    traj = outputs["trajectories.d1"]
     assert isinstance(traj, LammpsBinaryTrajectory)
     assert traj.number_steps == 5
     assert traj.time_steps == [0, 5, 10, 15, 20]
@@ -118,7 +118,7 @@ def test_parse_walltime_400(aiida_profile, aiida_localhost):
     )
     result, outputs = _run_parser(node)
     assert result.status == 400
-    assert "trajectory" in outputs  # partial trajectory still attached
+    assert "trajectories.d1" in outputs  # partial trajectory still attached
 
 
 def test_parse_minimize_not_converged_402(aiida_profile, aiida_localhost):
@@ -367,10 +367,7 @@ def test_parser_collects_all_generated_files_as_dynamic_outputs(
     assert isinstance(outputs["restartfiles.r1_restart"], orm.SinglefileData)
     assert isinstance(outputs["restartfiles.r2_restart"], orm.SinglefileData)
 
-    # singular outputs kept for backward compatibility (primary/last/first)
-    assert "trajectory" in outputs
-    assert isinstance(
-        outputs["trajectory"], LammpsBinaryTrajectory
-    )  # last .bin preferred
-    assert "structure" in outputs  # last write_data
-    assert "restartfile" in outputs  # first restart
+    # namespaces are the only outputs now (no duplicate singular nodes)
+    assert "trajectory" not in outputs
+    assert "structure" not in outputs
+    assert "restartfile" not in outputs

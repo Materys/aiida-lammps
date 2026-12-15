@@ -17,6 +17,11 @@ from aiida.engine import (
 )
 
 from aiida_lammps.calculations.base import LammpsBaseCalculation
+from aiida_lammps.parsers.utils import (
+    last_write_data_name,
+    restartfile_output_for,
+    structure_output_for,
+)
 
 
 class LammpsBaseWorkChain(BaseRestartWorkChain):
@@ -68,11 +73,22 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
         except (NotExistentAttributeError, AttributeError):
             return None
 
+    def _last_write_data_name(self, calculation) -> str | None:
+        """Filename of the last write_data command of the calculation, if any."""
+        try:
+            commands = calculation.inputs.parameters.get_dict().get("commands", [])
+        except AttributeError:
+            return None
+        return last_write_data_name(commands)
+
     def _restart_from(self, calculation, restart_type: str) -> None:
         """Point the next run at the restart source of ``calculation``."""
         inputs = self.ctx.inputs
-        if restart_type == "restartfile" and "restartfile" in calculation.outputs:
-            inputs.input_restartfile = calculation.outputs.restartfile
+        if restart_type == "restartfile":
+            name = self._restartfile_name(calculation)
+            node = restartfile_output_for(name, calculation.outputs) if name else None
+            if node is not None:
+                inputs.input_restartfile = node
         elif restart_type == "remote_folder":
             latest = self._restartfile_name(calculation)
             if latest is not None:
@@ -82,10 +98,13 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
                 settings["previous_restartfile"] = latest
                 inputs.settings = orm.Dict(settings)
             inputs.parent_folder = calculation.outputs.remote_folder
-        elif restart_type == "structure" and "structure" in calculation.outputs:
-            inputs.structure = calculation.outputs.structure
-            inputs.pop("input_restartfile", None)
-            inputs.pop("parent_folder", None)
+        elif restart_type == "structure":
+            name = self._last_write_data_name(calculation)
+            node = structure_output_for(name, calculation.outputs) if name else None
+            if node is not None:
+                inputs.structure = node
+                inputs.pop("input_restartfile", None)
+                inputs.pop("parent_folder", None)
 
     @process_handler(priority=600)
     def handle_unrecoverable_failure(self, calculation):
@@ -107,13 +126,25 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
     def handle_minimization_not_converged(self, calculation):
         """Minimization did not converge: resume from restartfile / remote folder / structure."""
         self.report("Minimization not converged, attempting restart")
-        if "restartfile" in calculation.outputs:
+        restart_name = self._restartfile_name(calculation)
+        restart_node = (
+            restartfile_output_for(restart_name, calculation.outputs)
+            if restart_name
+            else None
+        )
+        structure_name = self._last_write_data_name(calculation)
+        structure_node = (
+            structure_output_for(structure_name, calculation.outputs)
+            if structure_name
+            else None
+        )
+        if restart_node is not None:
             self._restart_from(calculation, "restartfile")
             action = "restarting from the stored restartfile"
-        elif self._restartfile_name(calculation) is not None:
+        elif restart_name is not None:
             self._restart_from(calculation, "remote_folder")
             action = "restarting from the remote folder of the previous calculation"
-        elif "structure" in calculation.outputs:
+        elif structure_node is not None:
             self._restart_from(calculation, "structure")
             action = "restarting from the last structure"
         else:

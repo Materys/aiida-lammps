@@ -351,5 +351,5 @@ def test_relax_meta_convergence_end_to_end(aiida_profile, lammps_code, potential
     ]
     assert len(children) >= 1
     # the cell must have relaxed from a=1.7 towards the LJ equilibrium (~1.55)
-    final_a = float(np.diag(node.outputs.structure.cell)[0])
+    final_a = float(np.diag(node.outputs.structures["aiida_final_dat"].cell)[0])
     assert final_a < 1.65

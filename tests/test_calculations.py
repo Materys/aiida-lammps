@@ -237,10 +237,10 @@ def test_end_to_end_run_with_real_lammps(
     )
     assert node.exit_status == 0, node.exit_message
     assert "results" in node.outputs
-    assert "trajectory" in node.outputs
+    assert "d1" in node.outputs.trajectories
     from aiida_lammps.data.binary_trajectory import LammpsBinaryTrajectory
 
-    traj = node.outputs.trajectory
+    traj = node.outputs.trajectories["d1"]
     assert isinstance(traj, LammpsBinaryTrajectory)
     assert traj.number_steps == 5
     assert traj.time_steps == [0, 5, 10, 15, 20]
@@ -329,8 +329,7 @@ def test_end_to_end_run_without_potential_file(
     )
     assert node.exit_status == 0, node.exit_message
     assert "results" in node.outputs
-    assert "trajectory" in node.outputs
-    assert node.outputs.trajectory.number_steps == 5
+    assert node.outputs.trajectories["d1"].number_steps == 5
 
 
 def test_no_potential_and_no_pair_style_rejected(

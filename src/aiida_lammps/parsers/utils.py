@@ -358,3 +358,29 @@ def script_to_commands(text: str) -> list[dict]:
             continue
         commands.append({"command": tokens[0], "args": tokens[1:]})
     return commands
+
+
+def last_write_data_name(commands: list[dict]) -> str | None:
+    """Filename of the last ``write_data`` command in the list, if any."""
+    names = [
+        e["args"][0] for e in commands if e["command"] == "write_data" and e["args"]
+    ]
+    return names[-1] if names else None
+
+
+def structure_output_for(name: str, outputs) -> orm.StructureData | None:
+    """The ``structures`` namespace entry for a write_data filename, if present."""
+    try:
+        structures = outputs.structures
+    except AttributeError:
+        return None
+    return structures.get(link_key(name))
+
+
+def restartfile_output_for(name: str, outputs) -> orm.SinglefileData | None:
+    """The ``restartfiles`` namespace entry for a restart filename, if present."""
+    try:
+        restartfiles = outputs.restartfiles
+    except AttributeError:
+        return None
+    return restartfiles.get(link_key(name))
