@@ -1,0 +1,13 @@
+{
+  "name": "mlip",
+  "description": "Machine-learning interatomic potential system (LAMMPS pair_style mliap, atom_style atomic). Requires a 'potential' input holding an MLIP model file (is_mlip true, e.g. pair_style 'mliap unified') with a passing potcheck scan, plus the per-run 'allow_unsafe_potentials' opt-in; the effective pair style must be mliap. Structure connectivity is optional and ignored (no topology sections under atom_style atomic). No command injections: the user writes the mliap pair_style/pair_coeff commands, which still pass the full schema/denylist/MLIP-gate pipeline.",
+  "required_fields": [],
+  "optional_fields": [],
+  "atom_style": "atomic",
+  "pair_style_allow": ["mliap"],
+  "pair_style_deny": [],
+  "is_mlip": true,
+  "requires_bonds": false,
+  "requires_typed": false,
+  "command_injections": []
+}
