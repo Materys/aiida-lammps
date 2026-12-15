@@ -22,7 +22,7 @@ the same schema, denylist and filename-sanitization pipeline as user commands.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import importlib
 import importlib.metadata
 import json
@@ -56,6 +56,7 @@ _SPEC_KEYS = frozenset(
         "requires_typed",
         "command_injections",
         "validate",
+        "field_defaults",
     }
 )
 
@@ -88,6 +89,7 @@ class SystemPreset:
     requires_typed: bool = False
     command_injections: tuple[CommandInjection, ...] = ()
     validate_hook: Callable[..., Any] | None = None
+    field_defaults: Mapping[str, Any] = field(default_factory=dict)
     source: str = "bundled"
 
     @property
@@ -157,6 +159,15 @@ class SystemPreset:
                 )
             injections.append(CommandInjection(inj["command"], tuple(args)))
 
+        field_defaults = spec.get("field_defaults", {})
+        if not isinstance(field_defaults, Mapping) or not all(
+            isinstance(k, str) for k in field_defaults
+        ):
+            raise ValidationError(
+                f"System preset {name!r} ({source}): 'field_defaults' must be a mapping "
+                f"of field name to default value, got {field_defaults!r}"
+            )
+
         validate_hook = spec.get("validate")
         if isinstance(validate_hook, str):
             # bundled JSON presets reference the hook by dotted path
@@ -187,6 +198,7 @@ class SystemPreset:
             requires_typed=bool(spec.get("requires_typed", False)),
             command_injections=tuple(injections),
             validate_hook=validate_hook,
+            field_defaults=dict(field_defaults),
             source=source,
         )
 
@@ -483,3 +495,15 @@ def validate_preset_inputs(
         result = preset.validate_hook(preset, system, structure, potential, commands)
         if isinstance(result, str) and result:
             raise InputValidationError(result)
+
+
+def field_default_context(
+    preset: SystemPreset, system: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Injection context keys ``system_<field>`` for preset field defaults not set in ``system``."""
+    system = system or {}
+    return {
+        f"system_{key}": value
+        for key, value in preset.field_defaults.items()
+        if key not in system
+    }
