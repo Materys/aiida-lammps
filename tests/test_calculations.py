@@ -3,6 +3,7 @@
 import os
 
 from aiida import orm
+from aiida.common.exceptions import InputValidationError
 from aiida.common.folders import SandboxFolder
 from aiida.engine.utils import instantiate_process
 from aiida.manage.manager import get_manager
@@ -247,3 +248,86 @@ def test_end_to_end_run_with_real_lammps(
     assert step["timestep"] == 20
     assert step["natoms"] == 4
     assert set(step["fields"]) == {"id", "type", "x", "y", "z"}
+
+
+def _make_process_no_potential(lammps_code, structure_al, base_commands, **extra):
+    runner = get_manager().get_runner()
+    inputs = {
+        "code": lammps_code,
+        "structure": structure_al,
+        "parameters": orm.Dict({"commands": base_commands}),
+        "metadata": {"options": {"resources": {"num_machines": 1}}},
+    }
+    inputs.update(extra)
+    return instantiate_process(runner, LammpsBaseCalculation, **inputs)
+
+
+def test_prepare_without_potential_inline_pair_coeff(
+    aiida_profile, lammps_code, structure_al, base_commands
+):
+    """Built-in pair style with inline pair_coeff: no potential input needed."""
+    process = _make_process_no_potential(lammps_code, structure_al, base_commands)
+    folder, calcinfo = _prepare(process)
+    assert "potential.dat" not in folder.get_content_list()
+    assert "structure.dat" in folder.get_content_list()
+    input_in = _read(folder, "input.in")
+    assert "pair_coeff * * 0.1 1.0" in input_in
+    assert calcinfo.retrieve_list  # output/log/dump files still retrieved
+
+
+def test_potential_dat_reference_without_potential_rejected(
+    aiida_profile, lammps_code, structure_al, base_commands
+):
+    """pair_coeff pointing at potential.dat without a potential input is an error."""
+    commands = [
+        *base_commands,
+        {"command": "pair_coeff", "args": ["*", "*", "potential.dat"]},
+    ]
+    process = _make_process_no_potential(lammps_code, structure_al, commands)
+    with pytest.raises(InputValidationError, match="potential"):
+        _prepare(process)
+
+
+@pytest.mark.lammps_call
+def test_end_to_end_run_without_potential_file(
+    aiida_profile, lammps_code, structure_al, base_commands
+):
+    """Full engine run using only a built-in pair style with inline pair_coeff."""
+    import os
+
+    from aiida.engine import run_get_node
+
+    if not os.path.exists(lammps_code.filepath_executable):
+        pytest.skip("no LAMMPS executable available")
+    commands = [
+        *[c for c in base_commands if c["command"] != "run"],
+        {
+            "command": "dump",
+            "args": [
+                "d1",
+                "all",
+                "custom",
+                "5",
+                "traj.bin",
+                "id",
+                "type",
+                "x",
+                "y",
+                "z",
+            ],
+        },
+        {"command": "run", "args": ["20"]},
+    ]
+    _result, node = run_get_node(
+        LammpsBaseCalculation,
+        code=lammps_code,
+        structure=structure_al,
+        parameters=orm.Dict({"commands": commands}),
+        metadata={
+            "options": {"resources": {"num_machines": 1}, "max_wallclock_seconds": 300}
+        },
+    )
+    assert node.exit_status == 0, node.exit_message
+    assert "results" in node.outputs
+    assert "trajectory" in node.outputs
+    assert node.outputs.trajectory.number_steps == 5

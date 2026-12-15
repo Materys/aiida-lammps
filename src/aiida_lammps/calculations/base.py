@@ -170,7 +170,10 @@ class LammpsBaseCalculation(CalcJob):
         spec.input(
             "potential",
             valid_type=LammpsPotentialData,
-            help="Potential used in the LAMMPS calculation",
+            required=False,
+            help="Potential file used in the LAMMPS calculation. Optional: omit it "
+            "when the command list uses a built-in pair style with inline "
+            "`pair_coeff` parameters (potential.dat is then not written).",
         )
         spec.input(
             "parameters",
@@ -318,12 +321,23 @@ class LammpsBaseCalculation(CalcJob):
         settings = self.inputs.settings.get_dict() if "settings" in self.inputs else {}
         _schema_version, commands = self._get_commands()
 
-        # Calc-time re-scan of the potential (stored scan_verdict is never trusted)
+        # Calc-time re-scan of the potential (stored scan_verdict is never trusted).
+        # Optional input: skip entirely when the run uses inline pair_coeff params.
         allow_unsafe_potentials = bool(self.inputs.allow_unsafe_potentials.value)
-        rescan_and_gate(
-            self.inputs.potential, allow_unsafe_potentials=allow_unsafe_potentials
-        )
-        check_species(self.inputs.potential, self.inputs.structure)
+        if "potential" in self.inputs:
+            rescan_and_gate(
+                self.inputs.potential, allow_unsafe_potentials=allow_unsafe_potentials
+            )
+            check_species(self.inputs.potential, self.inputs.structure)
+        else:
+            # a command list referencing potential.dat without a potential input is an error
+            for entry in commands:
+                if POTENTIAL_FILENAME in entry.get("args", []):
+                    raise InputValidationError(
+                        f"Command '{entry['command']}' references {POTENTIAL_FILENAME!r} "
+                        "but no 'potential' input was given; pass a LammpsPotentialData "
+                        "or use inline pair_coeff parameters"
+                    )
 
         # restart handling: auto-rewrite the command list
         local_copy_list: list = []
@@ -368,9 +382,10 @@ class LammpsBaseCalculation(CalcJob):
         with folder.open(STRUCTURE_FILENAME, "w") as handle:
             handle.write(structure_content)
 
-        # write the potential file
-        with folder.open(POTENTIAL_FILENAME, "wb") as handle:
-            handle.write(self.inputs.potential.read_bytes())
+        # write the potential file (only when a potential was given)
+        if "potential" in self.inputs:
+            with folder.open(POTENTIAL_FILENAME, "wb") as handle:
+                handle.write(self.inputs.potential.read_bytes())
 
         # write the rendered input script
         with folder.open(INPUT_FILENAME, "w") as handle:
