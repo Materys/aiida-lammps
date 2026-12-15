@@ -1,9 +1,10 @@
 """Python binding for the potcheck scanner (scan-only, never executes payloads).
 
-The scanner is the Rust crate in ``tools/potcheck``. The plugin ships the native
-binary (``potcheck/bin/potcheck`` inside this package); the wasm build
-(``tools/potcheck/target/wasm32-unknown-unknown/release/potcheck.wasm``) is
-used by the platform upload worker (out of scope for the plugin).
+The scanner is the Rust crate in ``tools/potcheck``. No prebuilt binary is
+shipped in git: the native binary is built with cargo (``cargo build --release
+--manifest-path tools/potcheck/Cargo.toml``) -- by tox/CI after ``pip install``,
+or lazily by :func:`find_binary` when the crate source is available. The wasm
+build is used only by the platform upload worker (out of scope for the plugin).
 
 ABI: bytes in -> JSON report out (``verdict`` is ``allow`` or ``deny``; ``deny``
 is absolute and must never be overridden). The report carries the auto-detected
@@ -37,8 +38,38 @@ MLIP_FAMILIES = frozenset({"mace", "nequip", "sevennet", "torchscript"})
 MLIP_PAIR_STYLE_PREFIX = "mliap"
 
 
+def _try_build_native() -> str | None:
+    """Build the native (never wasm) potcheck binary from the bundled crate.
+
+    Only used as a fallback when no binary exists; disabled by setting
+    ``AIIDA_LAMMPS_POTCHECK_AUTOBUILD=0``. Returns the binary path or None.
+    """
+    crate = (
+        Path(__file__).parent.parent.parent.parent / "tools" / "potcheck" / "Cargo.toml"
+    )
+    if not crate.exists():
+        return None
+    try:
+        subprocess.run(
+            ["cargo", "build", "--release", "--manifest-path", str(crate)],
+            capture_output=True,
+            timeout=900,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if _REPO_BIN.exists():
+        return str(_REPO_BIN)
+    return None
+
+
 def find_binary() -> str:
-    """Locate the native potcheck binary."""
+    """Locate the native potcheck binary.
+
+    Resolution order: ``AIIDA_LAMMPS_POTCHECK_BIN`` env var, a binary previously
+    built into the package dir, a cargo build in the repo (``tools/potcheck/target``),
+    and finally a lazy cargo build of the bundled crate (native only).
+    """
     env = os.environ.get("AIIDA_LAMMPS_POTCHECK_BIN")
     if env:
         return env
@@ -46,10 +77,15 @@ def find_binary() -> str:
         return str(_PACKAGE_BIN)
     if _REPO_BIN.exists():
         return str(_REPO_BIN)
+    if os.environ.get("AIIDA_LAMMPS_POTCHECK_AUTOBUILD", "1") != "0":
+        built = _try_build_native()
+        if built:
+            return built
     raise ValidationError(
         "potcheck native binary not found; build it with "
         "`cargo build --release --manifest-path tools/potcheck/Cargo.toml` "
-        "or set AIIDA_LAMMPS_POTCHECK_BIN"
+        "(the tox/CI pipeline does this after pip install) or set "
+        "AIIDA_LAMMPS_POTCHECK_BIN"
     )
 
 
