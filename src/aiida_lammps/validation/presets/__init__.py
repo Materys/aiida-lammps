@@ -1,0 +1,327 @@
+"""System-preset registry for the v2 ``lammps.base`` calculation.
+
+A *system preset* is a declarative table entry describing how a system should be
+initialized (required/optional ``system`` input fields, ``atom_style``,
+potential constraints, and commands to inject into the setup prefix of the
+command list). Presets come from two sources, merged by :func:`load_presets`:
+
+- **bundled**: JSON files next to this module (``*.json``), in the same style as
+  the bundled versioned command schemas in ``validation/schemas/``);
+- **third-party**: entry points in the ``aiida_lammps.system_presets`` group
+  (declared in ``pyproject.toml``). An entry point must load to a mapping with
+  the same keys as a bundled JSON preset; a ``validate`` callable hook is also
+  accepted for entry-point presets.
+
+The base calculation resolves the optional ``system`` input through
+:func:`resolve_system` and injects the preset's commands with
+:func:`augment_commands` *before* command-list validation (in both the namespace
+validator and ``prepare_for_submission``), so injected commands pass through
+the same schema, denylist and filename-sanitization pipeline as user commands.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+import importlib.metadata
+import json
+from pathlib import Path
+from typing import Any
+
+from aiida.common.exceptions import InputValidationError, ValidationError
+
+from aiida_lammps.validation.renderer import _setup_prefix_len
+from aiida_lammps.validation.validator import _normalize_commands
+
+#: Entry-point group third-party packages use to register system presets.
+ENTRY_POINT_GROUP = "aiida_lammps.system_presets"
+
+#: Directory holding the bundled declarative preset table (``*.json``).
+PRESETS_DIR = Path(__file__).parent
+
+#: Keys a preset spec (bundled JSON or entry point) may declare.
+_SPEC_KEYS = frozenset(
+    {
+        "name",
+        "description",
+        "required_fields",
+        "optional_fields",
+        "atom_style",
+        "pair_style_allow",
+        "pair_style_deny",
+        "is_mlip",
+        "requires_bonds",
+        "requires_typed",
+        "command_injections",
+        "validate",
+    }
+)
+
+
+@dataclass(frozen=True)
+class CommandInjection:
+    """One command a preset injects into the setup prefix of the command list."""
+
+    command: str
+    args: tuple[str, ...] = ()
+
+    def render(self) -> str:
+        """The command as it will appear on one input-script line."""
+        return " ".join([self.command, *self.args])
+
+
+@dataclass(frozen=True)
+class SystemPreset:
+    """A resolved system preset (bundled or entry-point)."""
+
+    name: str
+    description: str = ""
+    required_fields: tuple[str, ...] = ()
+    optional_fields: tuple[str, ...] = ()
+    atom_style: str | None = None
+    pair_style_allow: tuple[str, ...] | None = None
+    pair_style_deny: tuple[str, ...] = ()
+    is_mlip: bool = False
+    requires_bonds: bool = False
+    requires_typed: bool = False
+    command_injections: tuple[CommandInjection, ...] = ()
+    validate_hook: Callable[..., Any] | None = None
+    source: str = "bundled"
+
+    @property
+    def allowed_fields(self) -> tuple[str, ...]:
+        """Fields accepted in the ``system`` dict: ``preset`` plus the preset's fields."""
+        return ("preset", *self.required_fields, *self.optional_fields)
+
+    @classmethod
+    def from_spec(
+        cls, name: str, spec: Mapping[str, Any], source: str = "bundled"
+    ) -> SystemPreset:
+        """Build a preset from a declarative spec mapping (JSON dict or entry point)."""
+        if not isinstance(spec, Mapping):
+            raise ValidationError(
+                f"System preset {name!r} ({source}) must be a mapping, got {type(spec).__name__}"
+            )
+        unknown = sorted(set(spec) - _SPEC_KEYS)
+        if unknown:
+            raise ValidationError(
+                f"System preset {name!r} ({source}) declares unknown key(s) {unknown}; "
+                f"known keys: {sorted(_SPEC_KEYS)}"
+            )
+
+        def _str_tuple(key: str) -> tuple[str, ...]:
+            value = spec.get(key, [])
+            if not isinstance(value, list) or not all(
+                isinstance(v, str) for v in value
+            ):
+                raise ValidationError(
+                    f"System preset {name!r} ({source}): {key!r} must be a list of strings, got {value!r}"
+                )
+            return tuple(value)
+
+        atom_style = spec.get("atom_style")
+        if atom_style is not None and not isinstance(atom_style, str):
+            raise ValidationError(
+                f"System preset {name!r} ({source}): 'atom_style' must be a string or null, got {atom_style!r}"
+            )
+
+        allow = spec.get("pair_style_allow")
+        if allow is not None and (
+            not isinstance(allow, list) or not all(isinstance(v, str) for v in allow)
+        ):
+            raise ValidationError(
+                f"System preset {name!r} ({source}): 'pair_style_allow' must be a list of strings or null, got {allow!r}"
+            )
+
+        raw_injections = spec.get("command_injections", [])
+        if not isinstance(raw_injections, list):
+            raise ValidationError(
+                f"System preset {name!r} ({source}): 'command_injections' must be a list, got {raw_injections!r}"
+            )
+        injections: list[CommandInjection] = []
+        for i, inj in enumerate(raw_injections):
+            if not isinstance(inj, Mapping) or not isinstance(inj.get("command"), str):
+                raise ValidationError(
+                    f"System preset {name!r} ({source}): command_injections[{i}] must be a mapping "
+                    f"with a string 'command' key, got {inj!r}"
+                )
+            args = inj.get("args", [])
+            if isinstance(args, str):
+                args = args.split()
+            if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+                raise ValidationError(
+                    f"System preset {name!r} ({source}): command_injections[{i}] 'args' must be a "
+                    f"list of strings, got {args!r}"
+                )
+            injections.append(CommandInjection(inj["command"], tuple(args)))
+
+        validate_hook = spec.get("validate")
+        if validate_hook is not None and not callable(validate_hook):
+            raise ValidationError(
+                f"System preset {name!r} ({source}): 'validate' must be callable or null, got {validate_hook!r}"
+            )
+
+        return cls(
+            name=name,
+            description=str(spec.get("description", "")),
+            required_fields=_str_tuple("required_fields"),
+            optional_fields=_str_tuple("optional_fields"),
+            atom_style=atom_style,
+            pair_style_allow=tuple(allow) if allow is not None else None,
+            pair_style_deny=_str_tuple("pair_style_deny"),
+            is_mlip=bool(spec.get("is_mlip", False)),
+            requires_bonds=bool(spec.get("requires_bonds", False)),
+            requires_typed=bool(spec.get("requires_typed", False)),
+            command_injections=tuple(injections),
+            validate_hook=validate_hook,
+            source=source,
+        )
+
+
+def _iter_entry_point_specs():
+    """Yield ``(name, spec, source)`` for every entry point in the group."""
+    for ep in importlib.metadata.entry_points(group=ENTRY_POINT_GROUP):
+        try:
+            spec = ep.load()
+        except Exception as exc:
+            raise ValidationError(
+                f"Could not load system preset entry point {ep.name!r} ({ep.value!r}): {exc}"
+            ) from exc
+        name = spec.get("name") if isinstance(spec, Mapping) else None
+        yield (str(name) if name else ep.name), spec, f"entry-point:{ep.name}"
+
+
+def load_presets() -> dict[str, SystemPreset]:
+    """All registered presets: bundled JSON table plus the entry-point group.
+
+    Entry-point presets are merged after the bundled ones (a third-party preset
+    may override a bundled name).
+    """
+    presets: dict[str, SystemPreset] = {}
+    for path in sorted(PRESETS_DIR.glob("*.json")):
+        with open(path, encoding="utf8") as handle:
+            spec = json.load(handle)
+        if not isinstance(spec, dict) or not isinstance(spec.get("name"), str):
+            raise ValidationError(
+                f"Bundled system preset {path.name} must be a JSON object with a string 'name' key"
+            )
+        name = spec["name"]
+        presets[name] = SystemPreset.from_spec(
+            name, spec, source=f"bundled:{path.name}"
+        )
+    for name, spec, source in _iter_entry_point_specs():
+        presets[name] = SystemPreset.from_spec(name, spec, source=source)
+    return presets
+
+
+def available_presets() -> dict[str, SystemPreset]:
+    """Mapping of preset name -> :class:`SystemPreset` (bundled + entry points)."""
+    return load_presets()
+
+
+def get_preset(name: str) -> SystemPreset:
+    """Look up a preset by name.
+
+    :raises InputValidationError: unknown name, listing the available presets.
+    """
+    all_presets = load_presets()
+    try:
+        return all_presets[name]
+    except KeyError:
+        raise InputValidationError(
+            f"Unknown system preset {name!r}; available presets: {', '.join(sorted(all_presets))}"
+        ) from None
+
+
+def resolve_system(system: Any) -> SystemPreset:
+    """Resolve and field-validate the ``system`` input dict.
+
+    Checks that ``system`` is a mapping with a string ``preset`` key, that the
+    preset exists, and that no unknown fields are given (unknown field -> error
+    listing the preset's allowed fields; missing required field -> error).
+
+    :raises InputValidationError: on any resolution/field failure.
+    """
+    if not isinstance(system, Mapping):
+        raise InputValidationError(
+            f"'system' must be a dict with a 'preset' key, e.g. {{'preset': 'atomic'}}; got {system!r}"
+        )
+    if "preset" not in system:
+        raise InputValidationError(
+            f"'system' must contain a 'preset' key naming the system preset, "
+            f"e.g. {{'preset': 'atomic'}}; got keys {sorted(system)}"
+        )
+    name = system["preset"]
+    if not isinstance(name, str) or not name:
+        raise InputValidationError(
+            f"Invalid 'preset' in 'system', must be a non-empty string, got {name!r}"
+        )
+    preset = get_preset(name)
+    allowed = set(preset.allowed_fields)
+    unknown = sorted(str(k) for k in system if k not in allowed)
+    if unknown:
+        raise InputValidationError(
+            f"Unknown field(s) {unknown} in 'system' for preset {name!r}; "
+            f"allowed fields for preset {name!r}: {list(preset.allowed_fields)}"
+        )
+    missing = sorted(f for f in preset.required_fields if f not in system)
+    if missing:
+        raise InputValidationError(
+            f"system preset {name!r} requires field(s) {missing} in 'system'; "
+            f"allowed fields for preset {name!r}: {list(preset.allowed_fields)}"
+        )
+    return preset
+
+
+def augment_commands(commands: Any, preset: SystemPreset) -> list[dict[str, Any]]:
+    """Inject the preset's commands into the setup prefix of the command list.
+
+    Runs *before* :func:`~aiida_lammps.validation.validator.validate_command_list`
+    so injected commands are themselves schema-checked, denylisted and
+    sanitized. Injected commands are placed at the end of the leading setup
+    prefix, so the auto-inserted ``read_data`` still lands after them.
+
+    Conflict rules:
+
+    - a user command with the same name and the same args -> injection skipped;
+    - a user command with the same name but different args -> ``InputValidationError``;
+    - a user ``atom_style`` conflicting with the preset's declared ``atom_style``
+      -> ``InputValidationError`` (same value is fine).
+
+    :returns: the normalized, augmented command list (new list; input not mutated).
+    :raises InputValidationError: on conflicts or malformed commands.
+    """
+    normalized = _normalize_commands(commands)
+
+    if preset.atom_style is not None:
+        for entry in normalized:
+            if entry["command"] == "atom_style" and entry["args"]:
+                user_style = entry["args"][0]
+                if user_style != preset.atom_style:
+                    raise InputValidationError(
+                        f"system preset {preset.name!r} requires atom_style {preset.atom_style!r} "
+                        f"but the command list sets atom_style {user_style!r} "
+                        "(conflicting atom_style); remove the atom_style command or "
+                        "choose a preset matching it"
+                    )
+
+    injected: list[dict[str, Any]] = []
+    for injection in preset.command_injections:
+        entry = {"command": injection.command, "args": list(injection.args)}
+        if any(e == entry for e in injected):
+            continue  # duplicate injection within the preset itself
+        existing = [e for e in normalized if e["command"] == injection.command]
+        if any(e["args"] == entry["args"] for e in existing):
+            continue  # same command with the same value: injection skipped
+        if existing:
+            raise InputValidationError(
+                f"system preset {preset.name!r} injects {injection.render()!r} but the command "
+                f"list already contains {injection.command!r} with different args "
+                f"{[e['args'] for e in existing]} (conflict); remove one of them"
+            )
+        injected.append(entry)
+
+    if not injected:
+        return normalized
+    pos = _setup_prefix_len(normalized)
+    return [*normalized[:pos], *injected, *normalized[pos:]]
