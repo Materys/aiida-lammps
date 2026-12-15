@@ -4,6 +4,7 @@ import os
 
 from aiida import orm
 from aiida.common.links import LinkType
+import pytest
 
 from aiida_lammps.data.binary_trajectory import LammpsBinaryTrajectory
 from aiida_lammps.parsers.base import LammpsBaseParser
@@ -173,6 +174,51 @@ Atoms
     # properties survive on the fork; on upstream they are simply absent
     assert getattr(out_kind, "properties", {}) == getattr(kind, "properties", {})
     assert list(out.sites[0].position) == [0.1, 0.2, 0.3]
+
+
+def test_write_data_parse_image_flags_and_box_origin(aiida_profile, aiida_localhost):
+    """Modern write_data appends image flags and may not be origin-aligned.
+
+    Regression test for the meta-convergence loop: after `fix box/relax` the
+    box bounds are shifted (e.g. xlo=0.025...) and atom lines carry trailing
+    integer image flags -- these must not be mistaken for coordinates.
+    """
+    from aiida_lammps.parsers.utils import parse_lammps_data_file
+
+    structure = orm.StructureData(cell=[[1.6, 0, 0], [0, 1.6, 0], [0, 0, 1.6]])
+    structure.append_atom(position=[0, 0, 0], symbols="Al")
+    structure.store()
+
+    data_file = """LAMMPS data file via write_data, version 13 Nov 2026, timestep = 9, units = lj
+
+4 atoms
+1 atom types
+
+0.02519308952366599 1.5748069104763343 xlo xhi
+0.02519308952366599 1.5748069104763343 ylo yhi
+0.02519308952366599 1.5748069104763343 zlo zhi
+0 0 0 xy xz yz
+
+Masses
+
+1 1
+
+Atoms # atomic
+
+1 1 0.02519308952366599 0.02519308952366599 0.02519308952366599 0 0 0
+2 1 0.02519308952366599 0.7999999999999998 0.7999999999999998 0 0 0
+3 1 0.7999999999999998 0.02519308952366599 0.7999999999999998 1 0 0
+4 1 0.7999999999999998 0.7999999999999998 0.02519308952366599 0 0 0
+"""
+    out = parse_lammps_data_file(data_file, structure)
+    cell = out.cell
+    assert round(float(cell[0][0]), 6) == 1.549614
+    positions = [list(site.position) for site in out.sites]
+    # image flags are not coordinates; positions are shifted by the box origin
+    assert positions[0] == pytest.approx([0.0, 0.0, 0.0], abs=1e-6)
+    assert positions[1] == pytest.approx([0.0, 0.77481, 0.77481], abs=1e-4)
+    assert positions[2] == pytest.approx([0.77481, 0.0, 0.77481], abs=1e-4)
+    assert positions[3] == pytest.approx([0.77481, 0.77481, 0.0], abs=1e-4)
 
 
 def test_parse_missing_output_304(aiida_profile, aiida_localhost):

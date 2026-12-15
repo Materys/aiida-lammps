@@ -98,6 +98,36 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
         return None
 
     @process_handler(
+        priority=620,
+        exit_codes=[
+            LammpsBaseCalculation.exit_codes.ERROR_ENERGY_NOT_CONVERGED,  # pylint: disable=no-member
+            LammpsBaseCalculation.exit_codes.ERROR_FORCE_NOT_CONVERGED,  # pylint: disable=no-member
+        ],
+    )
+    def handle_minimization_not_converged(self, calculation):
+        """Minimization did not converge: resume from restartfile / remote folder / structure."""
+        self.report("Minimization not converged, attempting restart")
+        if "restartfile" in calculation.outputs:
+            self._restart_from(calculation, "restartfile")
+            action = "restarting from the stored restartfile"
+        elif self._restartfile_name(calculation) is not None:
+            self._restart_from(calculation, "remote_folder")
+            action = "restarting from the remote folder of the previous calculation"
+        elif "structure" in calculation.outputs:
+            self._restart_from(calculation, "structure")
+            action = "restarting from the last structure"
+        else:
+            self.report_error_handled(
+                calculation, "no restart source available, aborting..."
+            )
+            return ProcessHandlerReport(
+                True,
+                self.exit_codes.ERROR_UNRECOVERABLE_FAILURE,  # pylint: disable=no-member
+            )
+        self.report_error_handled(calculation, action)
+        return ProcessHandlerReport(True)
+
+    @process_handler(
         priority=610,
         exit_codes=[LammpsBaseCalculation.exit_codes.ERROR_OUT_OF_WALLTIME],  # pylint: disable=no-member
     )

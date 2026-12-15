@@ -2027,7 +2027,7 @@
       ]
     }
   },
-  "generated_at": "2026-12-15T09:18:11+00:00",
+  "generated_at": "2026-12-15T09:41:04+00:00",
   "generated_from": "lammps source tree @ e6dfbdf57ff6e320d50da6c8da4c0c97a7a9a5db",
   "lammps_release": "13 Nov 2026",
   "schema_version": "lammps-13Nov2026",
@@ -8123,7 +8123,96 @@
     },
     "minimize_style": {
       "command": null,
-      "styles": {}
+      "styles": {
+        "DEPRECATED": {
+          "accelerated": "",
+          "required_package": null
+        },
+        "cg": {
+          "accelerated": "",
+          "required_package": null
+        },
+        "cg/kk": {
+          "accelerated": "k",
+          "required_package": null
+        },
+        "cg/kk/device": {
+          "accelerated": "k",
+          "required_package": null
+        },
+        "cg/kk/host": {
+          "accelerated": "k",
+          "required_package": null
+        },
+        "fire": {
+          "accelerated": "",
+          "required_package": null
+        },
+        "fire/kk": {
+          "accelerated": "k",
+          "required_package": null
+        },
+        "fire/kk/device": {
+          "accelerated": "k",
+          "required_package": null
+        },
+        "fire/kk/host": {
+          "accelerated": "k",
+          "required_package": null
+        },
+        "fire/old": {
+          "accelerated": "",
+          "required_package": null
+        },
+        "hftn": {
+          "accelerated": "",
+          "required_package": null
+        },
+        "quickmin": {
+          "accelerated": "",
+          "required_package": null
+        },
+        "quickmin/kk": {
+          "accelerated": "k",
+          "required_package": null
+        },
+        "quickmin/kk/device": {
+          "accelerated": "k",
+          "required_package": null
+        },
+        "quickmin/kk/host": {
+          "accelerated": "k",
+          "required_package": null
+        },
+        "sd": {
+          "accelerated": "",
+          "required_package": null
+        },
+        "sd/kk": {
+          "accelerated": "k",
+          "required_package": null
+        },
+        "sd/kk/device": {
+          "accelerated": "k",
+          "required_package": null
+        },
+        "sd/kk/host": {
+          "accelerated": "k",
+          "required_package": null
+        },
+        "spin": {
+          "accelerated": "",
+          "required_package": "SPIN"
+        },
+        "spin/cg": {
+          "accelerated": "",
+          "required_package": "SPIN"
+        },
+        "spin/lbfgs": {
+          "accelerated": "",
+          "required_package": "SPIN"
+        }
+      }
     },
     "neighbor_style": {
       "command": null,

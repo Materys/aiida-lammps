@@ -56,7 +56,7 @@ STYLE_FAMILIES = {
     "region": ("RegionStyle", "region_"),
     "atom_style": ("AtomStyle", "atom_"),
     "integrate_style": ("IntegrateStyle", None),
-    "minimize_style": ("MinStyle", None),
+    "minimize_style": ("MinimizeStyle", None),
     "comm_style": ("CommStyle", None),
     "neighbor_style": ("NeighborStyle", None),
     "neigh_modify_style": (None, None),  # not a style command; placeholder
