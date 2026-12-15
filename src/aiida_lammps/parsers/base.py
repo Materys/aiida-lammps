@@ -29,8 +29,12 @@ import numpy as np
 from aiida_lammps.data.binary_trajectory import LammpsBinaryTrajectory
 from aiida_lammps.data.trajectory import LammpsTrajectory
 from aiida_lammps.parsers.parse_raw import parse_outputfile
-from aiida_lammps.parsers.utils import parse_lammps_data_file, script_to_commands
-from aiida_lammps.validation.renderer import primary_dump
+from aiida_lammps.parsers.utils import (
+    link_key,
+    parse_lammps_data_file,
+    script_to_commands,
+)
+from aiida_lammps.validation.renderer import find_dump_commands, primary_dump
 
 OUTPUT_FILENAME = "lammps.out"
 LOG_FILENAME = "log.lammps"
@@ -92,35 +96,53 @@ class LammpsBaseParser(Parser):
         commands = self._input_commands()
         self._parse_trajectory(commands, list_of_files)
 
-        # restart file
+        # restart files: ALL write_restart/restart outputs -> restartfiles.<name>;
+        # singular `restartfile` keeps the first one (backward compatible)
         restart_names = [
             e["args"][0]
             for e in commands
             if e["command"] in ("write_restart", "restart") and e["args"]
         ]
+        singular_restart_done = False
         for name in restart_names:
-            if name in list_of_files:
+            if name not in list_of_files:
+                continue
+            with self.node.outputs.retrieved.base.repository.open(
+                name, mode="rb"
+            ) as handle:
+                self.out(
+                    f"restartfiles.{link_key(name)}",
+                    orm.SinglefileData(handle, filename=name),
+                )
+            if not singular_restart_done:
                 with self.node.outputs.retrieved.base.repository.open(
                     name, mode="rb"
                 ) as handle:
                     self.out("restartfile", orm.SinglefileData(handle, filename=name))
                 results["compute_variables"]["restartfile_name"] = name
-                break
+                singular_restart_done = True
 
-        # write_data -> final structure
+        # write_data -> structures: ALL write_data outputs -> structures.<name>;
+        # singular `structure` keeps the last one (backward compatible)
         write_data_names = [
             e["args"][0] for e in commands if e["command"] == "write_data" and e["args"]
         ]
-        if write_data_names and write_data_names[-1] in list_of_files:
+        last_write_data = write_data_names[-1] if write_data_names else None
+        for name in write_data_names:
+            if name not in list_of_files:
+                continue
             content = self.node.outputs.retrieved.base.repository.get_object_content(
-                write_data_names[-1]
+                name
             )
             # raw calculations have no structure input: placeholder kinds are used
             ref_structure = (
                 self.node.inputs.structure if "structure" in self.node.inputs else None
             )
             structure = parse_lammps_data_file(content, ref_structure)
-            self.out("structure", structure)
+            self.out(f"structures.{link_key(name)}", structure)
+            if name == last_write_data:
+                # separate node object: a node can carry only one CREATE link
+                self.out("structure", parse_lammps_data_file(content, ref_structure))
 
         # expose results (always, even on mid-script failure -> partial results)
         self.out("results", orm.Dict(results))
@@ -173,32 +195,49 @@ class LammpsBaseParser(Parser):
             return script_to_commands(content)
         return []
 
-    def _parse_trajectory(
-        self, commands: list[dict[str, Any]], list_of_files: list[str]
-    ) -> None:
-        """Attach the primary trajectory (last dump, preferring .bin)."""
-        primary = primary_dump(commands)
-        if primary is None or len(primary["args"]) < 5:
-            return
-        filename = primary["args"][4]
-        if filename not in list_of_files:
-            return
-        field_names = primary["args"][5:]
+    def _trajectory_node(self, filename: str, field_names: list[str]):
+        """Build a trajectory node from a retrieved dump file."""
         if filename.endswith(".bin"):
             with self.node.outputs.retrieved.base.repository.open(
                 filename, mode="rb"
             ) as handle:
-                trajectory = LammpsBinaryTrajectory(
+                return LammpsBinaryTrajectory(
                     handle, filename=filename, field_names=field_names
                 )
-        else:
-            with self.node.outputs.retrieved.base.repository.open(filename) as handle:
-                trajectory = LammpsTrajectory(handle, aliases={})
-        self.out("trajectory", trajectory)
-        # legacy convenience: last-step structure for text trajectories
-        if isinstance(trajectory, LammpsTrajectory):
-            with contextlib.suppress(Exception):
-                self.out("structure", trajectory.get_step_structure(-1))
+        with self.node.outputs.retrieved.base.repository.open(filename) as handle:
+            return LammpsTrajectory(handle, aliases={})
+
+    def _parse_trajectory(
+        self, commands: list[dict[str, Any]], list_of_files: list[str]
+    ) -> None:
+        """Attach ALL dump outputs to ``trajectories.<dump_id>``; the singular
+        ``trajectory`` output keeps the primary one (last dump, preferring .bin)."""
+        primary = primary_dump(commands)
+        primary_filename = (
+            primary["args"][4]
+            if primary is not None and len(primary["args"]) >= 5
+            else None
+        )
+        for dump in find_dump_commands(commands):
+            if len(dump["args"]) < 5:
+                continue
+            dump_id, filename = dump["args"][0], dump["args"][4]
+            if filename not in list_of_files:
+                continue
+            field_names = dump["args"][5:]
+            # NB: a node can only carry one CREATE link, so the primary dump is
+            # parsed twice: once for the namespace entry, once for `trajectory`
+            self.out(
+                f"trajectories.{link_key(dump_id)}",
+                self._trajectory_node(filename, field_names),
+            )
+            if filename == primary_filename:
+                trajectory = self._trajectory_node(filename, field_names)
+                self.out("trajectory", trajectory)
+                # legacy convenience: last-step structure for text trajectories
+                if isinstance(trajectory, LammpsTrajectory):
+                    with contextlib.suppress(Exception):
+                        self.out("structure", trajectory.get_step_structure(-1))
 
     def _check_convergence(
         self, minimize_cmd: dict[str, Any], global_data: dict[str, Any]
