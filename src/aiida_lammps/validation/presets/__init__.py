@@ -385,6 +385,13 @@ def augment_commands(
 
     - a user command with the same name and the same args -> injection skipped;
     - a user command with the same name but different args -> ``InputValidationError``;
+    - ``fix`` is special-cased: LAMMPS allows several ``fix`` commands with
+      distinct fix IDs, so for an injected ``fix`` only the fix ID (``args[0]``)
+      is compared -- a user ``fix`` with the same ID and same args skips the
+      injection, the same ID with different args is an ``InputValidationError``,
+      and any other fix ID coexists with the injected one (e.g. the rigid/CG
+      preset's ``fix aiida_rigid`` plus a user thermostat ``fix aiida_md all
+      nvt ...``);
     - a user ``atom_style`` conflicting with the preset's declared ``atom_style``
       -> ``InputValidationError`` (same value is fine).
 
@@ -414,6 +421,21 @@ def augment_commands(
         if any(e == entry for e in injected):
             continue  # duplicate injection within the preset itself
         existing = [e for e in normalized if e["command"] == injection.command]
+        if injection.command == "fix":
+            # LAMMPS semantics are per fix ID: several fixes with distinct IDs
+            # coexist, so only the ID (args[0]) may conflict, not the whole arg list.
+            fix_id = entry["args"][0] if entry["args"] else None
+            same_id = [e for e in existing if e["args"] and e["args"][0] == fix_id]
+            if any(e["args"] == entry["args"] for e in same_id):
+                continue  # same fix ID with the same args: injection skipped
+            if same_id:
+                raise InputValidationError(
+                    f"system preset {preset.name!r} injects {injection.render()!r} but the command "
+                    f"list already defines fix ID {fix_id!r} with different args "
+                    f"{[e['args'] for e in same_id]} (conflict); remove one of them"
+                )
+            injected.append(entry)
+            continue
         if any(e["args"] == entry["args"] for e in existing):
             continue  # same command with the same value: injection skipped
         if existing:
