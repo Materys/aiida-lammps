@@ -1,13 +1,36 @@
 """Workflow tests: lammps.relax / lammps.md are standalone high-level templates
 on top of lammps.base — the md.*/relax.* knobs are translated into appended
-commands on the user's base command list, and both expose allow_unsafe_*."""
+commands on the user's base command list, and both expose allow_unsafe_*.
+
+Also covers the automatic typing step of lammps.base (ticket 09): when the
+``lammps.system`` preset requires a typed structure and the input structure
+has no ``typing`` array, the base workchain runs the ``lammps.typing``
+calcfunction before the calculation (backend stubbed through
+``FORCE_FIELD_BACKENDS``; the calculation itself is replaced by a recording
+stub process so no LAMMPS executable is needed).
+"""
+
+from dataclasses import replace
+import io
+from typing import ClassVar
 
 from aiida import orm
+from aiida.common import AttributeDict
+from aiida.common.exceptions import InputValidationError
+from aiida.common.folders import SandboxFolder
+from aiida.engine import CalcJob, run_get_node
 from aiida.engine.utils import instantiate_process
 from aiida.manage.manager import get_manager
 from aiida.plugins import WorkflowFactory
+import numpy as np
 import pytest
 
+from aiida_lammps.calculations.base import LammpsBaseCalculation
+from aiida_lammps.data.potential import LammpsPotentialData
+from aiida_lammps.typing import FORCE_FIELD_BACKENDS
+import aiida_lammps.validation.presets as presets_module
+from aiida_lammps.validation.presets import available_presets, get_preset
+from aiida_lammps.workflows.base import LammpsBaseWorkChain
 from aiida_lammps.workflows.molecular_dynamics import LammpsMDWorkChain
 from aiida_lammps.workflows.relax import LammpsRelaxWorkChain
 
@@ -353,3 +376,321 @@ def test_relax_meta_convergence_end_to_end(aiida_profile, lammps_code, potential
     # the cell must have relaxed from a=1.7 towards the LJ equilibrium (~1.55)
     final_a = float(np.diag(node.outputs.structures["aiida_final_dat"].cell)[0])
     assert final_a < 1.65
+
+
+# ---------------------------------------------------------------------------
+# ticket 09: automatic typing step of the base workchain
+# ---------------------------------------------------------------------------
+
+CELL10 = [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]]
+
+# User command list for a force-field style run (schema-valid; the pair_coeff
+# references the potential file, so the 'potential' input is written as
+# potential.dat).
+FF_COMMANDS = [
+    {"command": "units", "args": ["real"]},
+    {"command": "boundary", "args": ["p", "p", "p"]},
+    {"command": "pair_style", "args": ["lj/cut/coul/long", "10.0"]},
+    {"command": "pair_coeff", "args": ["*", "*", "potential.dat", "O", "H"]},
+    {"command": "run", "args": ["10"]},
+]
+
+
+def _water_structure(typed: bool = False) -> orm.StructureData:
+    """One water molecule with an explicit ``bonds`` array.
+
+    Untyped by default; with ``typed=True`` it also carries ``typing`` and
+    ``charges`` arrays (as the ``lammps.typing`` output or user input would).
+    """
+    structure = orm.StructureData(cell=CELL10)
+    for position, symbol in (
+        ([1.0, 1.0, 1.0], "O"),
+        ([1.96, 1.0, 1.0], "H"),
+        ([0.76, 1.93, 1.0], "H"),
+    ):
+        structure.append_atom(position=position, symbols=symbol)
+    structure.set_array("bonds", np.array([[0, 1], [0, 2]], dtype=np.int64))
+    if typed:
+        structure.set_array("typing", np.array([1, 2, 2], dtype=np.int64))
+        structure.set_array("charges", np.array([-0.8, 0.4, 0.4], dtype=np.float64))
+    return structure
+
+
+def _potential_ff() -> LammpsPotentialData:
+    """A benign fake classical-FF potential node (pair_style lj/cut/coul/long, species [O, H])."""
+    return LammpsPotentialData.from_file(
+        io.BytesIO(b"# fake force field\n"),
+        pair_style="lj/cut/coul/long",
+        species=["O", "H"],
+        filename="ff.txt",
+    )
+
+
+class _StubForceField:
+    """Force-field backend stub for the public ``FORCE_FIELD_BACKENDS`` registry.
+
+    Labels each representative atom ``"<element><local index>"`` with charge
+    ``0.1 * (local index + 1)`` and records every call.
+    """
+
+    def __init__(self):
+        self.calls: list[list[int]] = []
+
+    def __call__(self, structure, atoms, inference):
+        atoms = [int(a) for a in atoms]
+        self.calls.append(atoms)
+        labels, charges = [], []
+        for r, atom in enumerate(atoms):
+            kind = structure.get_kind(structure.sites[atom].kind_name)
+            labels.append(f"{kind.symbols[0]}{r}")
+            charges.append(0.1 * (r + 1))
+        return {
+            "atom_types": labels,
+            "charges": charges,
+            "potential_file": b"# stub force field\n",
+            "pair_style": "lj/cut/coul/long",
+        }
+
+
+@pytest.fixture
+def stub_force_field(monkeypatch):
+    """Register the stub backend under the custom force-field name 'stub-ff'."""
+    backend = _StubForceField()
+    monkeypatch.setitem(FORCE_FIELD_BACKENDS, "stub-ff", backend)
+    return backend
+
+
+class _StubCalcProcess(CalcJob):
+    """Stand-in for ``LammpsBaseCalculation``: records its inputs, emits ``results``.
+
+    A ``CalcJob`` subclass (so the full ``metadata.options`` namespace of the
+    exposed calc inputs is accepted) whose ``run`` skips the actual LAMMPS
+    launch, letting the workchain run end to end (submit -> inspect -> results)
+    without a LAMMPS executable while the test asserts on what the calculation
+    received.
+    """
+
+    recorded: ClassVar[list] = []
+
+    @classmethod
+    def define(cls, spec):
+        super().define(spec)
+        for name in (
+            "structure",
+            "potential",
+            "potential_control",
+            "parameters",
+            "settings",
+            "system",
+            "allow_unsafe_commands",
+            "allow_unsafe_potentials",
+            "input_restartfile",
+            "parent_folder",
+        ):
+            spec.input(name, required=False)
+        spec.output("results", valid_type=orm.Dict, required=False)
+        spec.output_namespace(
+            "trajectories", valid_type=orm.Data, dynamic=True, required=False
+        )
+        spec.output_namespace(
+            "structures", valid_type=orm.StructureData, dynamic=True, required=False
+        )
+        spec.output_namespace(
+            "restartfiles", valid_type=orm.SinglefileData, dynamic=True, required=False
+        )
+
+    async def run(self):
+        type(self).recorded.append(AttributeDict(self.inputs))
+        # emit every output the workchain requires (the exposed outputs of
+        # LammpsBaseCalculation: results + the CalcJob outputs + the dynamic
+        # namespaces), so the workchain's `results` step can out_many them
+        self.out("results", orm.Dict({"stub": True}))
+        self.out(
+            "remote_folder",
+            orm.RemoteData(
+                computer=self.inputs.code.computer, remote_path="/tmp/stub-remote"
+            ),
+        )
+        self.out("retrieved", orm.FolderData())
+        self.out("trajectories.stub", orm.Dict({"stub": True}))
+        if "structure" in self.inputs:
+            # a fresh node (re-emitting the input structure would create a graph cycle)
+            copy = orm.StructureData(cell=self.inputs.structure.cell)
+            for site in self.inputs.structure.sites:
+                copy.append_atom(position=list(site.position), symbols="Al")
+            self.out("structures.stub_dat", copy)
+        self.out(
+            "restartfiles.stub_restart",
+            orm.SinglefileData(io.BytesIO(b"stub"), filename="stub.restart"),
+        )
+        return 0
+
+
+@pytest.fixture
+def stub_calc(monkeypatch):
+    """Run the base workchain's process loop with the recording stub process."""
+    _StubCalcProcess.recorded = []
+    monkeypatch.setattr(LammpsBaseWorkChain, "_process_class", _StubCalcProcess)
+    return _StubCalcProcess
+
+
+def _wc_inputs(lammps_code, structure, commands, system=None, **extra_lammps):
+    lammps = {
+        "code": lammps_code,
+        "structure": structure,
+        "parameters": orm.Dict({"commands": commands}),
+        "metadata": {"options": {"resources": {"num_machines": 1}}},
+    }
+    if system is not None:
+        lammps["system"] = orm.Dict(system)
+    lammps.update(extra_lammps)
+    return {"lammps": lammps}
+
+
+def _calcfunctions_of(node):
+    return [c for c in node.called if isinstance(c, orm.CalcFunctionNode)]
+
+
+def test_base_workchain_exposes_typing_force_field_default_opls_aa():
+    port = LammpsBaseWorkChain.spec().inputs["typing_force_field"]
+    assert port.valid_type == orm.Str
+    assert port.default().value == "opls-aa"
+
+
+def test_base_workchain_runs_typing_before_calc_for_forcefield_preset(
+    aiida_profile, lammps_code, stub_force_field, stub_calc
+):
+    """forcefield preset + untyped structure -> lammps.typing runs first and the
+    calculation receives the typed structure and the FF potential."""
+    structure = _water_structure(typed=False)
+    inputs = _wc_inputs(
+        lammps_code, structure, FF_COMMANDS, system={"preset": "forcefield"}
+    )
+    # a non-default force field proves the input is passed through to the calcfunction
+    inputs["typing_force_field"] = orm.Str("stub-ff")
+
+    _outputs, node = run_get_node(LammpsBaseWorkChain, **inputs)
+
+    assert node.is_finished_ok, getattr(node, "exit_message", None)
+    # the typing calcfunction ran exactly once, through the stubbed backend
+    calcfunctions = _calcfunctions_of(node)
+    assert len(calcfunctions) == 1
+    assert stub_force_field.calls == [[0, 1, 2]]
+    # the calculation ran once and received the typed structure...
+    assert len(stub_calc.recorded) == 1
+    calc_inputs = stub_calc.recorded[0]
+    typed = calc_inputs.structure
+    assert typed.pk == calcfunctions[0].outputs.structure.pk
+    assert "typing" in typed.get_arraynames()
+    assert typed.get_array("typing").tolist() == [1, 2, 3]
+    assert "charges" in typed.get_arraynames()
+    # ...and the potential output of the typing (no potential input was given)
+    assert isinstance(calc_inputs.potential, LammpsPotentialData)
+    assert calc_inputs.potential.pk == calcfunctions[0].outputs.potential.pk
+
+
+def test_base_workchain_keeps_user_potential_when_typing(
+    aiida_profile, lammps_code, stub_force_field, stub_calc
+):
+    """The typing step only fills in ``lammps.potential`` when the calc has none."""
+    structure = _water_structure(typed=False)
+    potential = _potential_ff()
+    inputs = _wc_inputs(
+        lammps_code,
+        structure,
+        FF_COMMANDS,
+        system={"preset": "forcefield"},
+        potential=potential,
+    )
+    inputs["typing_force_field"] = orm.Str("stub-ff")
+
+    _outputs, node = run_get_node(LammpsBaseWorkChain, **inputs)
+
+    assert node.is_finished_ok, getattr(node, "exit_message", None)
+    assert len(_calcfunctions_of(node)) == 1
+    calc_inputs = stub_calc.recorded[0]
+    assert calc_inputs.potential.pk == potential.pk
+    assert "typing" in calc_inputs.structure.get_arraynames()
+
+
+def test_base_workchain_skips_typing_for_already_typed_structure(
+    aiida_profile, lammps_code, stub_force_field, stub_calc
+):
+    """Already-typed structure -> the typing step is skipped entirely: the
+    calcfunction is not called (no CalcFunctionNode, no backend call) and the
+    calculation gets the original structure node."""
+    structure = _water_structure(typed=True)
+    inputs = _wc_inputs(
+        lammps_code, structure, FF_COMMANDS, system={"preset": "forcefield"}
+    )
+
+    _outputs, node = run_get_node(LammpsBaseWorkChain, **inputs)
+
+    assert node.is_finished_ok, getattr(node, "exit_message", None)
+    assert _calcfunctions_of(node) == []
+    assert stub_force_field.calls == []
+    assert len(stub_calc.recorded) == 1
+    assert stub_calc.recorded[0].structure.pk == structure.pk
+
+
+def test_base_workchain_never_types_for_non_typed_preset(
+    aiida_profile, lammps_code, structure_al, base_commands, stub_force_field, stub_calc
+):
+    """The 'atomic' preset does not require a typed structure -> no typing step,
+    the calculation gets the input structure unchanged."""
+    inputs = _wc_inputs(
+        lammps_code, structure_al, base_commands, system={"preset": "atomic"}
+    )
+
+    _outputs, node = run_get_node(LammpsBaseWorkChain, **inputs)
+
+    assert node.is_finished_ok, getattr(node, "exit_message", None)
+    assert _calcfunctions_of(node) == []
+    assert stub_force_field.calls == []
+    assert len(stub_calc.recorded) == 1
+    assert stub_calc.recorded[0].structure.pk == structure_al.pk
+
+
+def test_base_workchain_no_system_input_never_types(
+    aiida_profile, lammps_code, structure_al, base_commands, stub_force_field, stub_calc
+):
+    """No 'lammps.system' input -> previous behavior exactly: no typing step."""
+    inputs = _wc_inputs(lammps_code, structure_al, base_commands)
+
+    _outputs, node = run_get_node(LammpsBaseWorkChain, **inputs)
+
+    assert node.is_finished_ok, getattr(node, "exit_message", None)
+    assert _calcfunctions_of(node) == []
+    assert stub_force_field.calls == []
+    assert stub_calc.recorded[0].structure.pk == structure_al.pk
+
+
+def test_bare_base_calculation_untyped_structure_error_names_lammps_typing(
+    aiida_profile, lammps_code, monkeypatch
+):
+    """A bare ``lammps.base`` CalcJob cannot launch processes, so it only validates
+    typedness: forcefield preset + untyped structure -> an actionable error naming
+    'lammps.typing', both at instantiation and again in prepare_for_submission."""
+    runner = get_manager().get_runner()
+    inputs = {
+        "code": lammps_code,
+        "structure": _water_structure(typed=False),
+        "potential": _potential_ff(),
+        "parameters": orm.Dict({"commands": FF_COMMANDS}),
+        "system": orm.Dict({"preset": "forcefield"}),
+        "metadata": {"options": {"resources": {"num_machines": 1}}},
+    }
+    # namespace validator at instantiation (ValueError wrapping the message)
+    with pytest.raises(ValueError, match=r"lammps\.typing"):
+        instantiate_process(runner, LammpsBaseCalculation, **inputs)
+    # prepare_for_submission re-runs the preset checks (never trusts
+    # validated-once state): relax the registry for instantiation only
+    real_presets = available_presets()
+    relaxed = replace(get_preset("forcefield"), requires_typed=False)
+    monkeypatch.setattr(
+        presets_module, "load_presets", lambda: {**real_presets, "forcefield": relaxed}
+    )
+    process = instantiate_process(runner, LammpsBaseCalculation, **inputs)
+    monkeypatch.undo()  # real registry restored: requires_typed is back on
+    with pytest.raises(InputValidationError, match=r"lammps\.typing"):
+        process.prepare_for_submission(SandboxFolder())
