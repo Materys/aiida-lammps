@@ -176,6 +176,8 @@ def test_typing_optional_extra_declared_in_pyproject():
     ]
     assert set(extras["typing"]) == {
         "foyer",
+        "openmm",
+        "openmmforcefields",
         "openff-toolkit",
         "openff-interchange",
         "openff-forcefields",
