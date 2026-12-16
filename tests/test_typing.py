@@ -762,3 +762,41 @@ def test_backends_are_lazy_engines_imported_only_on_use(monkeypatch):
         get_force_field_backend("smirnoff:openff-2.2.0")(structure, atoms, inference)
     with pytest.raises(TypingError, match="foyer"):
         get_force_field_backend("foyer:uff")(structure, atoms, inference)
+
+
+def test_bundled_force_field_registry_expanded_and_lazy():
+    """The bundled registry lists the concrete FF names; registering/resolving them
+    must not import any engine package or parse parameter files."""
+    import sys
+
+    from aiida_lammps.typing import FORCE_FIELD_BACKENDS, get_force_field_backend
+
+    expected = {
+        "opls-aa",
+        "oplsaa",
+        "smirnoff",
+        "sage",
+        "parsley",
+        "trappe",
+        "uff",
+        "dreiding",
+        "amber14",
+        "charmm36",
+        "espaloma",
+        "smirnoff-2.2.1",
+        "smirnoff-2.2.0",
+        "smirnoff-2.1.0",
+        "smirnoff-2.0.0",
+        "smirnoff-1.5.1",
+        "smirnoff-1.4.0",
+        "openff-2.2.1",
+        "openff-2.2.0",
+        "openff-2.1.0",
+        "openff-2.0.0",
+    }
+    assert expected <= set(FORCE_FIELD_BACKENDS)
+    for name in expected:
+        assert callable(get_force_field_backend(name))
+    assert "foyer" not in sys.modules
+    assert "openmm" not in sys.modules
+    assert not any(m.startswith("openff") for m in sys.modules)

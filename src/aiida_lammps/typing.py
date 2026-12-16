@@ -211,18 +211,37 @@ def _load_openff_force_field(ff_name: str):
     return ForceField(ff_name)
 
 
+def _openmm_data_path(rel: str) -> str:
+    """Resolve ``rel`` against openmm's app-data dir (lazy import of openmm)."""
+    import os
+
+    import openmm.app.data
+
+    return os.path.join(os.path.dirname(openmm.app.data.__file__), rel)
+
+
 @functools.lru_cache(maxsize=None)
 def _load_foyer_force_field(ff_spec: str):
     """Build a Foyer ForceField. LAZY: imports foyer and parses the XML only on first
     use of a given spec, then cached in-process. ``ff_spec`` is a builtin foyer name
-    (e.g. 'oplsaa') or a path/URL to an OpenMM XML force-field file."""
+    (e.g. 'oplsaa'), a path/URL to an OpenMM XML file, a comma-separated list of such
+    files, or 'openmm-data:<rel>' (resolved against openmm's app-data dir, optionally
+    comma-separated)."""
     import foyer
 
-    if ff_spec == "oplsaa" or not (
-        ff_spec.endswith(".xml") or ff_spec.startswith(("http://", "https://", "/"))
+    specs = [part.strip() for part in ff_spec.split(",")]
+    resolved = [
+        _openmm_data_path(part[len("openmm-data:") :])
+        if part.startswith("openmm-data:")
+        else part
+        for part in specs
+    ]
+    if len(resolved) == 1 and not (
+        resolved[0].endswith(".xml")
+        or resolved[0].startswith(("http://", "https://", "/"))
     ):
-        return foyer.Forcefield(name=ff_spec)
-    return foyer.Forcefield(forcefield_files=[ff_spec])
+        return foyer.Forcefield(name=resolved[0])
+    return foyer.Forcefield(forcefield_files=resolved)
 
 
 def get_force_field_backend(name: str) -> ForceFieldBackend:
@@ -1164,6 +1183,30 @@ def _make_espaloma_backend(model: str) -> ForceFieldBackend:
     return backend
 
 
+# --- bundled force-field registry -------------------------------------------------
+# Names resolve to backend factories; the parameter files themselves are parsed lazily
+# on first use (see _load_openff_force_field / _load_foyer_force_field) and cached
+# in-process. Versioned offxml names depend on the installed openff-forcefields package;
+# 'openmm-data:' specs depend on the installed openmm package. Using a name whose files
+# are absent raises a clear error at typing time.
 register_force_field("opls-aa", _make_foyer_backend("oplsaa"))
+register_force_field("oplsaa", _make_foyer_backend("oplsaa"))
 register_force_field("smirnoff", _make_openff_backend(DEFAULT_OPENFF_FORCE_FIELD))
+register_force_field("sage", _make_openff_backend("openff-2.2.1"))
+for _v in ("2.2.1", "2.2.0", "2.1.0", "2.0.0"):
+    register_force_field(f"smirnoff-{_v}", _make_openff_backend(f"openff-{_v}"))
+    register_force_field(f"openff-{_v}", _make_openff_backend(f"openff-{_v}"))
+register_force_field("parsley", _make_openff_backend("openff-1.5.1"))
+for _v in ("1.5.1", "1.4.0"):
+    register_force_field(f"smirnoff-{_v}", _make_openff_backend(f"openff-{_v}"))
+register_force_field("uff", _make_foyer_backend("openmm-data:uff.xml"))
+register_force_field("dreiding", _make_foyer_backend("openmm-data:dreiding.xml"))
+register_force_field(
+    "amber14",
+    _make_foyer_backend(
+        "openmm-data:amber14/protein.ff14SB.xml,openmm-data:amber14/tip3p.xml"
+    ),
+)
+register_force_field("charmm36", _make_foyer_backend("openmm-data:charmm36.xml"))
 register_force_field("trappe", _backend_trappe)
+register_force_field("espaloma", _make_espaloma_backend("latest"))
