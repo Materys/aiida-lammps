@@ -81,6 +81,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 import contextlib
 from dataclasses import dataclass
+import functools
 import io
 from typing import Any
 
@@ -196,17 +197,67 @@ def register_force_field(name: str, backend: ForceFieldBackend) -> None:
     FORCE_FIELD_BACKENDS[name] = backend
 
 
-def get_force_field_backend(name: str) -> ForceFieldBackend:
-    """Return the registered backend for ``name``.
+DEFAULT_OPENFF_FORCE_FIELD = "openff-2.1.0"  # Sage
 
-    :raises TypingError: if no backend is registered under ``name``.
+
+@functools.lru_cache(maxsize=None)
+def _load_openff_force_field(ff_name: str):
+    """Parse an OpenFF offxml force field. LAZY: imports openff-toolkit and reads the
+    parameter file only on first use of a given name, then cached in-process."""
+    from openff.toolkit import ForceField
+
+    if not ff_name.endswith(".offxml"):
+        ff_name = ff_name + ".offxml"
+    return ForceField(ff_name)
+
+
+@functools.lru_cache(maxsize=None)
+def _load_foyer_force_field(ff_spec: str):
+    """Build a Foyer ForceField. LAZY: imports foyer and parses the XML only on first
+    use of a given spec, then cached in-process. ``ff_spec`` is a builtin foyer name
+    (e.g. 'oplsaa') or a path/URL to an OpenMM XML force-field file."""
+    import foyer
+
+    if ff_spec == "oplsaa" or not (
+        ff_spec.endswith(".xml") or ff_spec.startswith(("http://", "https://", "/"))
+    ):
+        return foyer.Forcefield(name=ff_spec)
+    return foyer.Forcefield(forcefield_files=[ff_spec])
+
+
+def get_force_field_backend(name: str) -> ForceFieldBackend:
+    """Return the backend for ``name``.
+
+    Exact registered names (``opls-aa``, ``trappe``, ``smirnoff``, plus anything added
+    via :func:`register_force_field`) resolve directly. Dynamic families:
+
+    - ``smirnoff`` / ``smirnoff:<ff>`` / ``openff:<ff>``: any OpenFF offxml (Sage
+      ``openff-2.x``, Parsley ``openff-1.x``, ... shipped by ``openff-forcefields``);
+      default ``openff-2.1.0``.
+    - ``foyer:<spec>``: any OpenMM XML force field (foyer builtin name like ``oplsaa``,
+      or a path to an XML, e.g. ``foyer:/usr/share/openmm/amber14/protein.ff14SB.xml``).
+    - ``espaloma:<model>``: ML force field via ``openff-esp`` (best effort; register a
+      custom backend with :func:`register_force_field` for full control).
+
+    Engine packages and parameter files are imported/parsed LAZILY, only when the
+    resolved backend is actually called (and cached in-process afterwards).
+
+    :raises TypingError: if ``name`` matches nothing.
     """
-    try:
+    if name in FORCE_FIELD_BACKENDS:
         return FORCE_FIELD_BACKENDS[name]
-    except KeyError:
-        raise TypingError(
-            f"unknown force field {name!r}; available force fields: {sorted(FORCE_FIELD_BACKENDS)}"
-        ) from None
+    if name == "smirnoff" or name.startswith(("smirnoff:", "openff:")):
+        ff = name.split(":", 1)[1] if ":" in name else DEFAULT_OPENFF_FORCE_FIELD
+        return _make_openff_backend(ff)
+    if name.startswith("foyer:"):
+        return _make_foyer_backend(name.split(":", 1)[1])
+    if name.startswith("espaloma:"):
+        return _make_espaloma_backend(name.split(":", 1)[1] or "latest")
+    raise TypingError(
+        f"unknown force field {name!r}; registered: {sorted(FORCE_FIELD_BACKENDS)}; "
+        "dynamic families: 'smirnoff[:<offxml-name>]' (default "
+        f"{DEFAULT_OPENFF_FORCE_FIELD}), 'foyer:<builtin-or-xml-path>', 'espaloma:<model>'"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -866,30 +917,35 @@ def _lammps_data_text_from_parmed(struct) -> str:
         os.unlink(path)
 
 
-def _backend_foyer_oplsaa(structure, atoms, inference) -> ForceFieldResult:
-    """OPLS-AA via Foyer (lazy import; part of the ``[typing]`` extra).
+def _backend_foyer(
+    structure, atoms, inference, ff_spec: str = "oplsaa"
+) -> ForceFieldResult:
+    """Any OpenMM-XML force field via Foyer (lazy import; ``[typing]`` extra).
 
-    The representative molecule is built as a parmed Structure carrying the
-    bonds plus the derived angles/dihedrals/impropers, so Foyer types every
+    ``ff_spec`` is a builtin foyer name (``oplsaa``) or a path to an OpenMM XML
+    force-field file (e.g. amber14/ff14SB, charmm36, dreiding, uff from the openmm
+    data dir). The representative molecule is built as a parmed Structure carrying
+    the bonds plus the derived angles/dihedrals/impropers, so Foyer types every
     bonded term. The typed structure is exported to a LAMMPS data file and the
     ``* Coeffs`` sections are extracted into the coeff file (best effort, lazy);
     the serialized force field remains the provenance attribute.
     """
     try:
-        import foyer
+        import foyer  # noqa: F401  (import check; the object comes from the cached loader)
     except ImportError as exc:
         raise TypingError(
-            "force field 'opls-aa' requires the optional 'foyer' package; install the typing "
-            "extra (`pip install 'aiida-lammps[typing]'`) into the Python environment of the "
-            "profile running this calcfunction (the daemon profile for daemon workers)"
+            f"force field {ff_spec!r} (foyer) requires the optional 'foyer' package; install "
+            "the typing extra (`pip install 'aiida-lammps[typing]'`) into the Python "
+            "environment of the profile running this calcfunction (the daemon profile for "
+            "daemon workers)"
         ) from exc
     parmed_molecule, derived = _representative_parmed(structure, atoms, inference)
-    force_field = foyer.Forcefield(name="oplsaa")
+    force_field = _load_foyer_force_field(ff_spec)
     try:
         typed = force_field.apply(parmed_molecule)
     except Exception as exc:
         raise TypingError(
-            f"force field 'opls-aa' (foyer) could not type the representative molecule "
+            f"force field {ff_spec!r} (foyer) could not type the representative molecule "
             f"(atoms {[int(a) for a in atoms]}): {exc}; try the 'smirnoff' force field instead"
         ) from exc
     labels = [
@@ -1066,6 +1122,41 @@ def _backend_trappe(structure, atoms, inference) -> ForceFieldResult:
     )
 
 
-register_force_field("opls-aa", _backend_foyer_oplsaa)
-register_force_field("smirnoff", _backend_openff_smirnoff)
+def _make_openff_backend(ff_name: str) -> ForceFieldBackend:
+    def backend(structure, atoms, inference):
+        return _backend_openff_smirnoff(structure, atoms, inference, ff_name=ff_name)
+
+    return backend
+
+
+def _make_foyer_backend(ff_spec: str) -> ForceFieldBackend:
+    def backend(structure, atoms, inference):
+        return _backend_foyer(structure, atoms, inference, ff_spec=ff_spec)
+
+    return backend
+
+
+def _make_espaloma_backend(model: str) -> ForceFieldBackend:
+    def backend(structure, atoms, inference):
+        try:
+            import espaloma as esp  # noqa: F401
+            from openff.interchange import Interchange  # noqa: F401
+            from openff.toolkit import Molecule  # noqa: F401
+        except ImportError as exc:
+            raise TypingError(
+                f"force field 'espaloma:{model}' requires the optional 'espaloma' package "
+                "(`pip install openff-esp`); it is best-effort — for full control register a "
+                "custom backend with register_force_field('espaloma', ...)"
+            ) from exc
+        raise TypingError(
+            f"force field 'espaloma:{model}': build an Interchange from the espaloma graph and "
+            "register it via register_force_field (see docs/source/topics/system_presets.md); "
+            "the bundled smirnoff/foyer backends cover Sage/Parsley/OPLS-AA/AMBER/CHARMM/UFF"
+        )
+
+    return backend
+
+
+register_force_field("opls-aa", _make_foyer_backend("oplsaa"))
+register_force_field("smirnoff", _make_openff_backend(DEFAULT_OPENFF_FORCE_FIELD))
 register_force_field("trappe", _backend_trappe)

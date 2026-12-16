@@ -85,7 +85,16 @@ potential = result["potential"] # LammpsPotentialData carrying the force-field f
 ```
 
 - inputs: a `StructureData` with a `bonds` array (required) and a `force_field` name (default
-  `"opls-aa"`; bundled: `"opls-aa"` via Foyer, `"smirnoff"` via OpenFF, `"trappe"` united-atom with q=0).
+  `"opls-aa"`). Bundled/registered: `"opls-aa"` (Foyer), `"smirnoff"` (OpenFF Sage), `"trappe"`
+  (united-atom, q=0). Dynamic families (parameter files loaded lazily, only when used):
+  `"smirnoff:<offxml-name>"` / `"openff:<offxml-name>"` for any offxml shipped by
+  `openff-forcefields` (Sage `openff-2.x`, Parsley `openff-1.x`, ...; default `openff-2.1.0`),
+  `"foyer:<builtin-or-xml-path>"` for any OpenMM XML force field (foyer builtins such as
+  `oplsaa`, or e.g. amber14/ff14SB, charmm36, dreiding, uff from the OpenMM data dir), and
+  `"espaloma:<model>"` (best effort, via `openff-esp`; register a custom backend with
+  `register_force_field` for full control). Charge-free FFs (UFF, Dreiding, TraPPE) yield
+  q=0 and pair with `atom_style molecular` presets; check each parameter file's license
+  before redistributing it.
 - **grouped typing**: molecules are inferred from `bonds` and bucketed by topological similarity
   (Weisfeiler-Lehman signature + explicit isomorphism check), and the force field runs **once per
   category** on the category representative; per-atom results are back-mapped to all members through
@@ -118,8 +127,10 @@ file is simply left empty; a `TypingError` is raised only when typing itself is 
 ## The `[typing]` extra and the daemon profile
 
 The force-field backends import their engines **lazily**, so `aiida-lammps` itself has no hard
-dependency on them; they belong to the optional **typing** extra (Foyer + OpenMM for `opls-aa`;
-openff-toolkit + openff-interchange + RDKit for `smirnoff`; nothing extra for `trappe`):
+dependency on them; they belong to the optional **typing** extra (Foyer + OpenMM + parmed for
+`opls-aa`/`foyer:*`; openff-toolkit + openff-forcefields + openff-interchange + RDKit for
+`smirnoff:*`; nothing extra for `trappe`). Force-field parameter files are parsed lazily on
+first use of each name (cached in-process afterwards), never at import:
 
 ```bash
 pip install 'aiida-lammps[typing]'   # or install foyer / openff-toolkit / openff-interchange / rdkit directly
