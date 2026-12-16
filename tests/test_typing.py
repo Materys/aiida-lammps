@@ -800,3 +800,37 @@ def test_bundled_force_field_registry_expanded_and_lazy():
     assert "foyer" not in sys.modules
     assert "openmm" not in sys.modules
     assert not any(m.startswith("openff") for m in sys.modules)
+
+
+def test_default_pair_style_is_family_aware():
+    from aiida_lammps.typing import _default_pair_style
+
+    assert _default_pair_style("opls-aa") == "lj/cut/coul/long"
+    assert _default_pair_style("trappe") == "lj/cut"
+    assert _default_pair_style("uff") == "lj/cut"
+    assert _default_pair_style("dreiding") == "lj/cut"
+    assert _default_pair_style("foyer:uff") == "lj/cut"
+    assert _default_pair_style("charmm36") == "lj/charmm/coul/long"
+    assert _default_pair_style("smirnoff") == "lj/cut/coul/long"
+    assert _default_pair_style("smirnoff:openff-2.2.0") == "lj/cut/coul/long"
+    assert _default_pair_style("sage") == "lj/cut/coul/long"
+    assert _default_pair_style("gaff2") == "lj/cut/coul/long"
+    assert _default_pair_style("amber14") == "lj/cut/coul/long"
+
+
+def test_make_potential_uses_family_default_pair_style():
+    from aiida_lammps.typing import _make_potential
+
+    structure = make_structure(ethanol_atoms([0.0, 0.0, 0.0]), bonds=ethanol_bonds(0))
+    # backend reports no pair style -> family default by ff name
+    node = _make_potential("uff", b"# ff\n", "", structure, {"1": "c3"})
+    assert node.pair_style == "lj/cut"
+    node = _make_potential("charmm36", b"# ff\n", "", structure, {"1": "C"})
+    assert node.pair_style == "lj/charmm/coul/long"
+    node = _make_potential(
+        "smirnoff:openff-2.2.0", b"# ff\n", "", structure, {"1": "[H]"}
+    )
+    assert node.pair_style == "lj/cut/coul/long"
+    # a backend-reported pair style always wins
+    node = _make_potential("uff", b"# ff\n", "lj/cut/coul/long", structure, {"1": "c3"})
+    assert node.pair_style == "lj/cut/coul/long"
