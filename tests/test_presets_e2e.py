@@ -246,6 +246,7 @@ EXPECTED_ETHANOL_INPUT_IN = (
     "atom_style full\n"
     "labelmap atom 1 CT 2 OH 3 HC\n"
     "read_data structure.dat\n"
+    "group aiida_mol_1 molecule 1\n"
     "special_bonds charmm\n"
     "pair_modify mix geometric\n"
     "kspace_style pppm 1.0e-4\n"

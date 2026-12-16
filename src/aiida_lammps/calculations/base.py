@@ -39,6 +39,7 @@ from aiida_lammps.validation.presets import (
 from aiida_lammps.validation.renderer import (
     DEFAULT_STRUCTURE_FILENAME,
     ensure_default_dump,
+    ensure_molecule_groups,
     ensure_read_data,
     output_filenames,
     render_input_in,
@@ -580,14 +581,19 @@ class LammpsBaseCalculation(CalcJob):
         # inferred from the 'bonds' array when the structure does not carry them
         atom_style = self._atom_style(commands)
         array_overrides: dict[str, Any] = {}
-        if atom_style in ("molecular", "full") and "molecule_ids" not in set(
-            self.inputs.structure.get_arraynames()
-        ):
-            from aiida_lammps.topology import infer_molecules
+        if atom_style in ("molecular", "full"):
+            if "molecule_ids" in set(self.inputs.structure.get_arraynames()):
+                molecule_ids = self.inputs.structure.get_array("molecule_ids")
+            else:
+                from aiida_lammps.topology import infer_molecules
 
-            array_overrides["molecule_ids"] = infer_molecules(
-                self.inputs.structure
-            ).molecule_ids
+                molecule_ids = infer_molecules(self.inputs.structure).molecule_ids
+                array_overrides["molecule_ids"] = molecule_ids
+            # one 'group aiida_mol_<id> molecule <id>' per distinct molecule ID,
+            # right after read_data (group ... molecule resolves against the
+            # molecule IDs in the data file), so preset fields like the rigid/CG
+            # 'constraints' can target whole molecules by name
+            commands = ensure_molecule_groups(commands, molecule_ids)
         # atom-type ids follow the potential's species order when a potential is
         # given, so pair_coeff * * <file> <species> aligns with the numbering
         type_order = (

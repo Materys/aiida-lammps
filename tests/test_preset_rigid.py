@@ -10,6 +10,12 @@ potential, e.g. an LJ potential node, is accepted) and one injected
 ``constraints`` field (default ``["all"]``) via the ``{system_constraints}``
 injection context key that ``lammps.base`` flattens from the ``system`` dict.
 
+Ticket 24: for atom_style molecular/full, ``lammps.base`` additionally emits
+one ``group aiida_mol_<id> molecule <id>`` per distinct molecule ID right after
+``read_data`` (``group ... molecule`` needs the data file read first), and
+``constraints`` entries may be those ``aiida_mol_<id>`` group names instead of
+plain LAMMPS group IDs.
+
 Seams:
 
 - golden end-to-end through ``prepare_for_submission`` (rendered ``input.in`` /
@@ -67,12 +73,17 @@ RIGID_SYSTEM = {"preset": "rigid/CG", "constraints": ["all"]}
 # land at the end of the setup prefix; the auto-inserted read_data goes after
 # the injected atom_style (fix is not a setup command, so read_data lands
 # before it -- the same order LAMMPS' own examples use, since fix rigid needs
-# the molecule IDs read from the data file), and the default dump before run.
+# the molecule IDs read from the data file), then one auto-emitted
+# 'group aiida_mol_<id> molecule <id>' per distinct molecule ID (ticket 24;
+# group ... molecule also needs the data file read first), then the default
+# dump before run.
 EXPECTED_INPUT_IN = (
     "units lj\n"
     "boundary p p p\n"
     "atom_style molecular\n"
     "read_data structure.dat\n"
+    "group aiida_mol_1 molecule 1\n"
+    "group aiida_mol_2 molecule 2\n"
     "fix aiida_rigid all rigid molecule\n"
     "pair_style lj/cut 2.5\n"
     "pair_coeff * * 0.1 1.0\n"
@@ -268,11 +279,17 @@ def test_rigid_cg_golden_input_in(aiida_profile, lammps_code):
     lines = input_in.splitlines()
     # the injected atom_style precedes the auto-inserted read_data ...
     assert lines.index("atom_style molecular") < lines.index("read_data structure.dat")
-    # ... and the injected fix sits in the injected setup block (after read_data,
-    # before the user's pair commands): fix rigid needs the molecule IDs that
-    # read_data loads, matching LAMMPS' own examples (examples/rigid/in.rigid.molecule)
+    # ... the per-molecule groups land right after read_data (group ... molecule
+    # resolves against the molecule IDs in the data file, so they must come
+    # after the read) ...
+    read_pos = lines.index("read_data structure.dat")
+    assert lines[read_pos + 1] == "group aiida_mol_1 molecule 1"
+    assert lines[read_pos + 2] == "group aiida_mol_2 molecule 2"
+    # ... and the injected fix sits after the groups, before the user's pair
+    # commands: fix rigid needs the molecule IDs that read_data loads,
+    # matching LAMMPS' own examples (examples/rigid/in.rigid.molecule)
     fix_line = "fix aiida_rigid all rigid molecule"
-    assert lines.index(fix_line) > lines.index("read_data structure.dat")
+    assert lines.index(fix_line) > lines.index("group aiida_mol_2 molecule 2")
     assert lines.index(fix_line) < lines.index("pair_style lj/cut 2.5")
 
 
@@ -511,3 +528,187 @@ def test_constraints_omitted_defaults_to_all(aiida_profile, lammps_code):
     folder, _calcinfo = _prepare(process)
     input_in = _read(folder, "input.in")
     assert "fix aiida_rigid all rigid molecule" in input_in
+
+
+# ------------------------------------------------- ticket 24: per-molecule groups
+
+# Golden input.in when 'constraints' names the auto-emitted molecule groups:
+# the per-molecule group commands follow read_data and the fix targets them
+# (LAMMPS accepts a list of group names where a group-ID is expected).
+EXPECTED_INPUT_IN_MOL_CONSTRAINTS = (
+    "units lj\n"
+    "boundary p p p\n"
+    "atom_style molecular\n"
+    "read_data structure.dat\n"
+    "group aiida_mol_1 molecule 1\n"
+    "group aiida_mol_2 molecule 2\n"
+    "fix aiida_rigid aiida_mol_1 aiida_mol_2 rigid molecule\n"
+    "pair_style lj/cut 2.5\n"
+    "pair_coeff * * 0.1 1.0\n"
+    "dump aiida_traj all custom 100 aiida_trajectory.bin id type x y z\n"
+    "run 20\n"
+)
+
+
+def test_constraints_by_molecule_name_golden(aiida_profile, lammps_code):
+    """'constraints' entries may be the auto-emitted aiida_mol_<id> group
+    names: they render into 'fix aiida_rigid aiida_mol_1 aiida_mol_2 rigid
+    molecule' next to the emitted group commands."""
+    process = _make_process(
+        lammps_code,
+        _structure_two_molecules(),
+        _potential_h(),
+        RIGID_COMMANDS,
+        system={"preset": "rigid/CG", "constraints": ["aiida_mol_1", "aiida_mol_2"]},
+    )
+    folder, _calcinfo = _prepare(process)
+    input_in = _read(folder, "input.in")
+    assert input_in == EXPECTED_INPUT_IN_MOL_CONSTRAINTS
+
+
+def test_constraints_mixed_group_id_and_molecule_name(aiida_profile, lammps_code):
+    """Plain LAMMPS group IDs and aiida_mol_<id> names can be mixed in one
+    constraints list."""
+    process = _make_process(
+        lammps_code,
+        _structure_two_molecules(),
+        _potential_h(),
+        RIGID_COMMANDS,
+        system={"preset": "rigid/CG", "constraints": ["all", "aiida_mol_2"]},
+    )
+    folder, _calcinfo = _prepare(process)
+    input_in = _read(folder, "input.in")
+    assert "fix aiida_rigid all aiida_mol_2 rigid molecule" in input_in
+    assert "group aiida_mol_1 molecule 1" in input_in
+    assert "group aiida_mol_2 molecule 2" in input_in
+
+
+def test_constraints_unknown_molecule_group_rejected_at_instantiation(
+    aiida_profile, lammps_code
+):
+    """An aiida_mol_<id> constraint that is not a molecule ID of the structure
+    fails already at process instantiation (namespace validator)."""
+    with pytest.raises(ValueError, match="aiida_mol_99"):
+        _make_process(
+            lammps_code,
+            _structure_two_molecules(),
+            _potential_h(),
+            RIGID_COMMANDS,
+            system={"preset": "rigid/CG", "constraints": ["aiida_mol_99"]},
+        )
+
+
+def test_constraints_unknown_molecule_group_rejected_at_prepare(
+    aiida_profile, lammps_code, monkeypatch
+):
+    """prepare_for_submission re-runs the preset semantic checks: an unknown
+    aiida_mol_<id> reference -> InputValidationError even if the
+    namespace validator was bypassed."""
+    monkeypatch.setattr(
+        presets_module, "_check_molecule_group_refs", lambda *a, **k: None
+    )
+    process = _make_process(
+        lammps_code,
+        _structure_two_molecules(),
+        _potential_h(),
+        RIGID_COMMANDS,
+        system={"preset": "rigid/CG", "constraints": ["aiida_mol_99"]},
+    )
+    monkeypatch.undo()  # restore the real check
+    with pytest.raises(InputValidationError, match="aiida_mol_99"):
+        _prepare(process)
+
+
+def test_molecule_groups_from_explicit_molecule_ids_array(aiida_profile, lammps_code):
+    """A structure that carries its own 'molecule_ids' array (not inferred
+    from bonds): the per-molecule groups follow the array's distinct IDs and
+    the molecule column of structure.dat uses them unchanged."""
+    structure = _structure_two_molecules()
+    structure.set_array("molecule_ids", np.array([1, 1, 7, 7], dtype=int))
+    process = _make_process(
+        lammps_code,
+        structure,
+        _potential_h(),
+        RIGID_COMMANDS,
+        system={"preset": "rigid/CG", "constraints": ["aiida_mol_7"]},
+    )
+    folder, _calcinfo = _prepare(process)
+    lines = _read(folder, "input.in").splitlines()
+    read_pos = lines.index("read_data structure.dat")
+    assert lines[read_pos + 1] == "group aiida_mol_1 molecule 1"
+    assert lines[read_pos + 2] == "group aiida_mol_7 molecule 7"
+    assert "fix aiida_rigid aiida_mol_7 rigid molecule" in lines
+    structure_dat = _read(folder, "structure.dat")
+    atom_lines = (
+        structure_dat.split("Atoms # molecular\n\n")[1].split("\n\n")[0].splitlines()
+    )
+    assert [line.split()[1] for line in atom_lines] == ["1", "1", "7", "7"]
+
+
+def test_validate_preset_inputs_molecule_group_refs():
+    """Unit-level checks of the aiida_mol_<id> constraint validation."""
+    preset = get_preset("rigid/CG")
+    structure = _structure_two_molecules()
+    molecular = [{"command": "atom_style", "args": ["molecular"]}]
+    # valid molecule group + plain group ID pass
+    validate_preset_inputs(
+        preset,
+        {"preset": "rigid/CG", "constraints": ["aiida_mol_2", "all"]},
+        structure=structure,
+        commands=molecular,
+    )
+    # unknown molecule ID -> error naming the reference and the available groups
+    with pytest.raises(InputValidationError, match="aiida_mol_99") as excinfo:
+        validate_preset_inputs(
+            preset,
+            {"preset": "rigid/CG", "constraints": ["aiida_mol_99"]},
+            structure=structure,
+            commands=molecular,
+        )
+    assert "aiida_mol_1" in str(excinfo.value)  # available groups listed
+    # non-molecular atom_style -> molecule groups are not emitted at all
+    with pytest.raises(InputValidationError, match="molecular/full"):
+        validate_preset_inputs(
+            preset,
+            {"preset": "rigid/CG", "constraints": ["aiida_mol_1"]},
+            structure=structure,
+            commands=[{"command": "atom_style", "args": ["atomic"]}],
+        )
+
+
+def test_ensure_molecule_groups_placement_dedup_and_fallback():
+    """Unit tests of the renderer helper: groups land right after
+    read_data/read_restart (or after the setup prefix when no read command is
+    present), molecule ID 0 is skipped, and identical user-provided group
+    commands are not duplicated."""
+    from aiida_lammps.validation.renderer import ensure_molecule_groups
+
+    read = {"command": "read_data", "args": ["structure.dat"]}
+    fix = {"command": "fix", "args": ["aiida_rigid", "all", "rigid", "molecule"]}
+    cmds = [{"command": "units", "args": ["lj"]}, read, fix]
+    out = ensure_molecule_groups(cmds, [2, 1, 1, 0])
+    assert [e for e in out if e["command"] == "group"] == [
+        {"command": "group", "args": ["aiida_mol_1", "molecule", "1"]},
+        {"command": "group", "args": ["aiida_mol_2", "molecule", "2"]},
+    ]
+    assert out.index(out[2]) == out.index(read) + 1  # right after read_data
+    assert out[-1] == fix
+    # after read_restart (restart runs) the groups follow the restart read
+    restart = {"command": "read_restart", "args": ["lammps.restart"]}
+    out = ensure_molecule_groups([restart, fix], [3])
+    assert out[1] == {"command": "group", "args": ["aiida_mol_3", "molecule", "3"]}
+    # no read command: after the setup prefix
+    out = ensure_molecule_groups(
+        [{"command": "units", "args": ["lj"]}, {"command": "run", "args": ["1"]}], [5]
+    )
+    assert out[1]["command"] == "group"
+    # identical user group command is not duplicated (redefining a group name
+    # in LAMMPS overwrites the group)
+    user_group = {"command": "group", "args": ["aiida_mol_1", "molecule", "1"]}
+    out = ensure_molecule_groups([{"command": "units", "args": ["lj"]}, read, user_group], [1, 2])
+    group_lines = [e for e in out if e["command"] == "group"]
+    assert group_lines.count(user_group) == 1
+    assert {"command": "group", "args": ["aiida_mol_2", "molecule", "2"]} in group_lines
+    # no positive molecule IDs -> command list unchanged
+    cmds = [{"command": "units", "args": ["lj"]}, read]
+    assert ensure_molecule_groups(cmds, [0, 0]) == cmds

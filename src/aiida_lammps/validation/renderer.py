@@ -1,9 +1,11 @@
 """Render the validated v2 command list into a LAMMPS input script.
 
 Also implements the restart auto-rewrite of the command list
-(``read_data`` -> ``read_restart <file>`` plus an injected ``reset_timestep 0``)
-and the auto-insertion of ``read_data`` / a default binary dump when the user
-command list does not provide them.
+(``read_data`` -> ``read_restart <file>`` plus an injected ``reset_timestep 0``),
+the auto-insertion of ``read_data`` / a default binary dump when the user
+command list does not provide them, and the auto-insertion of per-molecule
+``group aiida_mol_<id> molecule <id>`` commands after the read (for
+molecular-capable atom styles).
 """
 
 from __future__ import annotations
@@ -86,6 +88,57 @@ def ensure_read_data(
         {"command": "read_data", "args": [structure_filename]},
         *commands[pos:],
     ]
+
+
+#: Prefix of the per-molecule groups auto-emitted by ``lammps.base`` for
+#: molecular-capable atom styles: one ``group aiida_mol_<id> molecule <id>``
+#: per distinct molecule ID, so preset fields (e.g. the rigid/CG
+#: ``constraints``) and user commands can reference whole molecules by name.
+MOLECULE_GROUP_PREFIX = "aiida_mol_"
+
+
+def molecule_group_name(molecule_id: int) -> str:
+    """The auto-emitted group name for a molecule ID: ``aiida_mol_<id>``."""
+    return f"{MOLECULE_GROUP_PREFIX}{int(molecule_id)}"
+
+
+def molecule_group_commands(molecule_ids) -> list[dict[str, Any]]:
+    """One ``group aiida_mol_<id> molecule <id>`` command per distinct molecule ID.
+
+    Molecule ID 0 ("no molecule" in the LAMMPS data-file convention) is skipped.
+    """
+    ids = sorted({int(m) for m in molecule_ids if int(m) > 0})
+    return [
+        {"command": "group", "args": [molecule_group_name(mid), "molecule", str(mid)]}
+        for mid in ids
+    ]
+
+
+def ensure_molecule_groups(
+    commands: list[dict[str, Any]], molecule_ids
+) -> list[dict[str, Any]]:
+    """Insert the per-molecule ``group aiida_mol_<id> molecule <id>`` commands
+    right after the ``read_data``/``read_restart`` entry.
+
+    LAMMPS resolves ``group ... molecule <id>`` against the molecule IDs stored
+    in the data/restart file, so these commands must come *after* the read (not
+    in the setup prefix). If no read command is present, they land after the
+    setup prefix. Identical user-provided ``group`` commands are not duplicated
+    (redefining a group name in LAMMPS overwrites the group, so a duplicate
+    would be harmless but noisy).
+    """
+    groups = molecule_group_commands(molecule_ids)
+    if not groups:
+        return commands
+    existing = {render_command(e) for e in commands if e["command"] == "group"}
+    groups = [g for g in groups if render_command(g) not in existing]
+    if not groups:
+        return commands
+    for i, entry in enumerate(commands):
+        if entry["command"] in ("read_data", "read_restart"):
+            return [*commands[: i + 1], *groups, *commands[i + 1 :]]
+    pos = _setup_prefix_len(commands)
+    return [*commands[:pos], *groups, *commands[pos:]]
 
 
 # Action commands: the default dump must be registered before the first one so

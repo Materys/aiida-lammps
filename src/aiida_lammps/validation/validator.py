@@ -43,6 +43,12 @@ STYLE_ARG_POSITION = {
     "dump": 2,
 }
 
+#: Style-family commands whose group-ID slot (after the ID) may hold a *list*
+#: of group names (LAMMPS >= 2021 union semantics, e.g.
+#: ``fix f g1 g2 rigid molecule``): the style is the first argument that
+#: names a known style of the family, not a fixed position.
+MULTI_GROUP_STYLE_COMMANDS = frozenset({"fix", "compute", "dump"})
+
 _VERSION_RE = re.compile(r"^lammps-(?P<version>.+)$")
 
 
@@ -194,8 +200,16 @@ def validate_command_list(
             # style names for style-selecting commands
             family = schema_entry.get("style_family")
             if family:
-                style_pos = STYLE_ARG_POSITION.get(command, 0)
                 styles = style_families.get(family, {}).get("styles", {})
+                style_pos = STYLE_ARG_POSITION.get(command, 0)
+                if command in MULTI_GROUP_STYLE_COMMANDS:
+                    # the group-ID slot may hold several group names, so the
+                    # style is the first arg naming a known style; fall back
+                    # to the fixed position for the error message
+                    style_pos = next(
+                        (j for j in range(1, len(args)) if args[j] in styles),
+                        style_pos,
+                    )
                 if style_pos < len(args) and args[style_pos] not in styles:
                     raise InputValidationError(
                         f"{where}: unknown {family} style {args[style_pos]!r} "

@@ -83,14 +83,17 @@ FF_SYSTEM = {"preset": "forcefield"}
 # Golden input.in: the injected atom_style and labelmap land in the setup
 # prefix (before the auto-inserted read_data; the labelmap id/label pairs come
 # from the kinds' 'lammps_type' properties with ids in the potential's species
-# order, C=1 H=2); the remaining injections follow read_data in preset order,
-# then the user's pair commands and the default dump before run.
+# order, C=1 H=2); right after read_data come the auto-emitted per-molecule
+# groups (ticket 24: atom_style full + inferred molecule ID 1 -> one group
+# command), then the remaining injections in preset order, the user's pair
+# commands and the default dump before run.
 EXPECTED_INPUT_IN = (
     "units real\n"
     "boundary p p p\n"
     "atom_style full\n"
     "labelmap atom 1 CT 2 HC\n"
     "read_data structure.dat\n"
+    "group aiida_mol_1 molecule 1\n"
     "special_bonds charmm\n"
     "pair_modify mix geometric\n"
     "kspace_style pppm 1.0e-4\n"

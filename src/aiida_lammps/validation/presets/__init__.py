@@ -32,7 +32,12 @@ from typing import Any
 
 from aiida.common.exceptions import InputValidationError, ValidationError
 
-from aiida_lammps.validation.renderer import _setup_prefix_len
+from aiida_lammps.topology import MOLECULE_IDS_ARRAY, infer_molecules
+from aiida_lammps.validation.renderer import (
+    MOLECULE_GROUP_PREFIX,
+    _setup_prefix_len,
+    molecule_group_name,
+)
 from aiida_lammps.validation.validator import _normalize_commands
 
 #: Entry-point group third-party packages use to register system presets.
@@ -475,6 +480,76 @@ def _pair_style_of(commands: list[dict[str, Any]], potential: Any) -> str | None
     return None
 
 
+def _atom_style_of(commands: list[dict[str, Any]]) -> str:
+    """The effective atom_style of a command list (first ``atom_style`` command)."""
+    for entry in commands:
+        if entry.get("command") == "atom_style" and entry.get("args"):
+            return str(entry["args"][0])
+    return "atomic"
+
+
+def _distinct_molecule_ids(structure: Any) -> list[int]:
+    """Distinct positive molecule IDs of a structure: the ``molecule_ids``
+    array when present, else inferred from the ``bonds`` array (1-based
+    connected components; 0 = no molecule and is skipped)."""
+    if MOLECULE_IDS_ARRAY in set(structure.get_arraynames()):
+        ids = structure.get_array(MOLECULE_IDS_ARRAY)
+    else:
+        ids = infer_molecules(structure).molecule_ids
+    return sorted({int(m) for m in ids if int(m) > 0})
+
+
+def _check_molecule_group_refs(
+    preset: SystemPreset,
+    system: Mapping[str, Any] | None,
+    structure: Any,
+    commands: list[dict[str, Any]] | None,
+) -> None:
+    """Validate ``aiida_mol_<id>`` references in ``system`` fields (e.g. the
+    rigid/CG ``constraints`` field).
+
+    ``lammps.base`` auto-emits one ``group aiida_mol_<id> molecule <id>`` per
+    distinct molecule ID (right after ``read_data``) when the atom_style is
+    molecular/full, so such a reference is valid only for those atom styles
+    and only for molecule IDs actually present in the structure. Any other
+    string stays a plain LAMMPS group ID (e.g. ``all``).
+    """
+    refs: list[str] = []
+    for value in (system or {}).values():
+        if isinstance(value, list):
+            refs.extend(
+                str(v)
+                for v in value
+                if isinstance(v, str) and v.startswith(MOLECULE_GROUP_PREFIX)
+            )
+    if not refs or structure is None:
+        return
+    style = _atom_style_of(commands or [])
+    if style not in ("molecular", "full"):
+        raise InputValidationError(
+            f"system preset {preset.name!r}: entry {sorted(set(refs))[0]!r} references an "
+            f"auto-emitted molecule group, but lammps.base only emits "
+            f"'group {MOLECULE_GROUP_PREFIX}<id> molecule <id>' for atom_style "
+            f"molecular/full (effective atom_style here: {style!r})"
+        )
+    available = _distinct_molecule_ids(structure)
+    unknown = sorted(
+        {
+            ref
+            for ref in refs
+            if not ref[len(MOLECULE_GROUP_PREFIX) :].isdigit()
+            or int(ref[len(MOLECULE_GROUP_PREFIX) :]) not in available
+        }
+    )
+    if unknown:
+        raise InputValidationError(
+            f"system preset {preset.name!r}: unknown molecule group(s) {unknown}; "
+            f"lammps.base emits 'group {MOLECULE_GROUP_PREFIX}<id> molecule <id>' only "
+            "for the molecule IDs present in the structure (available: "
+            f"{[molecule_group_name(i) for i in available] or 'none'})"
+        )
+
+
 def validate_preset_inputs(
     preset: SystemPreset,
     system: Mapping[str, Any] | None,
@@ -492,12 +567,17 @@ def validate_preset_inputs(
     - ``is_mlip``: a ``potential`` input with ``is_mlip`` true is required;
     - ``pair_style_allow`` / ``pair_style_deny``: checked against the effective
       pair style (first ``pair_style`` command, else the potential's);
+    - ``aiida_mol_<id>`` references in ``system`` fields (e.g. rigid/CG
+      ``constraints``): valid only for molecular/full atom styles and only for
+      molecule IDs present in the structure (``lammps.base`` auto-emits one
+      ``group aiida_mol_<id> molecule <id>`` per distinct molecule ID);
     - ``validate_hook``: called as ``hook(preset, system, structure, potential,
       commands)``; may return an error string, return None, or raise.
 
     :raises InputValidationError: on any failed check.
     """
     commands = commands or []
+    _check_molecule_group_refs(preset, system, structure, commands)
     if structure is not None:
         arraynames = set(structure.get_arraynames())
         if preset.requires_bonds and "bonds" not in arraynames:
