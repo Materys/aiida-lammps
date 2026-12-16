@@ -1386,9 +1386,12 @@ register_force_field(
         "openmm-data:amber14/protein.ff14SB.xml,openmm-data:amber14/tip3p.xml"
     ),
 )
-# Charge-free FFs (uff, dreiding, bare gaff XML) are deliberately NOT registered: q=0
-# silently would be wrong for polar systems. They remain reachable explicitly via the
-# dynamic path, e.g. foyer:openmm-data:uff.xml or foyer:ommff:gaff-2.4.xml.
+# uff/dreiding ARE registered: q=0 is the honest, intended result for the nonpolar /
+# organometallic systems they cover (pair style lj/cut, atom_style molecular presets).
+# Bare GAFF XML is NOT registered (GAFF implies charges; use the gaff-bcc family instead);
+# it stays reachable explicitly via foyer:ommff:gaff-2.4.xml.
+register_force_field("uff", _make_foyer_backend("openmm-data:uff.xml"))
+register_force_field("dreiding", _make_foyer_backend("openmm-data:dreiding.xml"))
 register_force_field("charmm36", _make_foyer_backend("openmm-data:charmm36.xml"))
 register_force_field("charmm36m", _make_foyer_backend("openmm-data:charmm36m.xml"))
 register_force_field("amber03", _make_foyer_backend("openmm-data:amber03.xml"))
