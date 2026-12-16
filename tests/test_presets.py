@@ -152,7 +152,9 @@ def test_bundled_atomic_preset_registered():
     all_presets = available_presets()
     assert "atomic" in all_presets
     preset = all_presets["atomic"]
-    assert preset.atom_style == "atomic"
+    # atom_style is null: the atomic preset never constrains a user atom_style
+    # command, so it is byte-identical to a no-system run in ALL cases
+    assert preset.atom_style is None
     assert preset.command_injections == ()
     assert preset.allowed_fields == ("preset",)
 
@@ -161,6 +163,25 @@ def test_entry_point_group_declared_in_pyproject():
     pyproject = Path(__file__).parent.parent / "pyproject.toml"
     text = pyproject.read_text(encoding="utf8")
     assert '[project.entry-points."aiida_lammps.system_presets"]' in text
+
+
+def test_typing_optional_extra_declared_in_pyproject():
+    """The docs tell users to ``pip install 'aiida-lammps[typing]'`` -- the extra
+    must exist (imports stay lazy in aiida_lammps.typing)."""
+    import tomllib
+
+    pyproject = Path(__file__).parent.parent / "pyproject.toml"
+    extras = tomllib.loads(pyproject.read_text(encoding="utf8"))["project"][
+        "optional-dependencies"
+    ]
+    assert set(extras["typing"]) == {
+        "foyer",
+        "openff-toolkit",
+        "openff-interchange",
+        "openff-forcefields",
+        "rdkit",
+        "parmed",
+    }
 
 
 def test_get_preset_unknown_lists_available():
@@ -341,22 +362,29 @@ def test_system_without_preset_key_rejected(
         )
 
 
-def test_atomic_preset_atom_style_conflict_rejected(
+def test_atomic_preset_user_atom_style_allowed_byte_identical(
     aiida_profile, lammps_code, structure_al, potential_lj, base_commands
 ):
+    """The atomic preset declares no atom_style (null), so a user atom_style
+    command never conflicts: the run is byte-identical to the no-system run
+    with the same commands (in ALL cases)."""
     commands = [
-        _cmd("atom_style", "full") if c["command"] == "atom_style" else c
+        _cmd("atom_style", "charge") if c["command"] == "atom_style" else c
         for c in base_commands
     ]
-    with pytest.raises(ValueError, match="atom_style") as excinfo:
-        _make_process(
-            lammps_code,
-            structure_al,
-            potential_lj,
-            commands,
-            system={"preset": "atomic"},
-        )
-    assert "conflict" in str(excinfo.value)
+    plain = _make_process(lammps_code, structure_al, potential_lj, commands)
+    with_system = _make_process(
+        lammps_code,
+        structure_al,
+        potential_lj,
+        commands,
+        system={"preset": "atomic"},
+    )
+    folder_plain, _ = _prepare(plain)
+    folder_system, _ = _prepare(with_system)
+    assert _read(folder_system, "input.in") == _read(folder_plain, "input.in")
+    assert _read(folder_system, "structure.dat") == _read(folder_plain, "structure.dat")
+    assert "atom_style charge" in _read(folder_system, "input.in").splitlines()
 
 
 def test_third_party_preset_renders_golden(

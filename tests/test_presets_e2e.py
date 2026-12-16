@@ -244,6 +244,7 @@ EXPECTED_ETHANOL_INPUT_IN = (
     "units real\n"
     "boundary p p p\n"
     "atom_style full\n"
+    "labelmap atom 1 CT 2 OH 3 HC\n"
     "read_data structure.dat\n"
     "special_bonds charmm\n"
     "pair_modify mix geometric\n"

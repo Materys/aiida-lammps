@@ -20,20 +20,16 @@ The hook signature is fixed by
 
 The hook may return an error string (raised as ``InputValidationError`` by
 the caller), return ``None``, or raise itself. Note that the hook does **not**
-receive the ``potential_control`` input -- see :func:`validate_reactive` for
-how presence of the ReaxFF control file is enforced.
+receive the ``potential_control`` input -- its presence is enforced
+declaratively via the preset's ``requires_ports`` (see
+:func:`validate_reactive`).
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-
-def _style_matches(style: str, rules: tuple[str, ...]) -> bool:
-    """A pair style matches a rule on equality or as a ``rule/...`` prefix."""
-    return any(
-        style == rule or style.startswith((rule + "/", rule + " ")) for rule in rules
-    )
+from aiida_lammps.validation.presets import style_matches
 
 
 def validate_reactive(
@@ -62,23 +58,15 @@ def validate_reactive(
     ------------------------------------------------
     The hook signature is fixed by the registry and does not include the
     ``potential_control`` input, so its presence cannot be tested here
-    directly. It is enforced in two complementary ways:
-
-    - ``potential_control`` given without ``potential``: rejected with a
-      clear ``InputValidationError`` by
-      ``LammpsBaseCalculation.prepare_for_submission`` ("'potential_control'
-      was given but no 'potential' input ...").
-    - ``potential`` given without ``potential_control`` (the reverse): the
-      preset always injects ``pair_style reaxff {control_filename}`` -- the
-      first argument of ``pair_style reaxff`` is the control file *cfile*
-      (``doc/src/pair_reaxff.rst``; LAMMPS would accept ``NULL``, but the
-      preset deliberately references the file) -- and the calculation writes
-      ``potential_control.dat`` only when the ``potential_control`` input is
-      present. A run that omits ``potential_control`` therefore fails at LAMMPS
-      time with LAMMPS' own "Cannot open ReaxFF control file" error. This
-      accepted-and-documented behavior is the simplest correct one available to
-      a hook that cannot see the input port (the alternative -- a mirrored
-      ``system`` field -- would only restate what the port already says).
+    directly. It is enforced declaratively instead: the preset declares
+    ``requires_ports: ["potential", "potential_control"]``, and
+    ``LammpsBaseCalculation`` checks that list against the full inputs
+    namespace both in the namespace validator (process instantiation) and in
+    ``prepare_for_submission`` -- a missing port is an ``InputValidationError``
+    naming the port, never a LAMMPS runtime failure. Additionally,
+    ``potential_control`` given without ``potential`` is rejected by
+    ``LammpsBaseCalculation.prepare_for_submission`` ("'potential_control'
+    was given but no 'potential' input ...").
 
     :returns: an error message string, or ``None`` when the inputs are valid.
     """
@@ -98,7 +86,7 @@ def validate_reactive(
     if potential is not None and allowed:
         tokens = (getattr(potential, "pair_style", "") or "").split()
         style = tokens[0] if tokens else None
-        if style is not None and not _style_matches(style, allowed):
+        if style is not None and not style_matches(style, allowed):
             return (
                 f"system preset {preset.name!r} requires pair_style in {list(allowed)} "
                 f"but the 'potential' input declares pair_style {style!r}; pass the ReaxFF "

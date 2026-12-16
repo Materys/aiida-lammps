@@ -59,11 +59,14 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
         spec.input(
             "typing_force_field",
             valid_type=orm.Str,
-            default=lambda: orm.Str(DEFAULT_FORCE_FIELD),
+            required=False,
             help="Force field passed as `force_field` to the 'lammps.typing' "
             "calcfunction when the automatic typing step runs (the resolved "
             "'lammps.system' preset requires a typed structure and the input "
-            "structure has no 'typing' array)",
+            "structure has no 'typing' array). Optional: when omitted, the "
+            "resolved system preset's 'default_force_field' is used (e.g. "
+            "'opls-aa' for the 'forcefield' preset), falling back to "
+            f"{DEFAULT_FORCE_FIELD!r}",
         )
         spec.outline(
             cls.setup,
@@ -116,6 +119,20 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
             return False
         return TYPING_ARRAY not in structure.get_arraynames()
 
+    def _typing_force_field(self) -> orm.Str:
+        """The force field for the typing step: the explicit
+        ``typing_force_field`` input when given, else the resolved system
+        preset's ``default_force_field`` (when a preset is given), else the
+        global default (``opls-aa``).
+        """
+        force_field = self.inputs.get("typing_force_field")
+        if force_field is not None:
+            return force_field
+        preset = self._resolved_system_preset()
+        if preset is not None and preset.default_force_field:
+            return orm.Str(preset.default_force_field)
+        return orm.Str(DEFAULT_FORCE_FIELD)
+
     def run_typing(self):
         """Run the ``lammps.typing`` calcfunction and feed the calc inputs.
 
@@ -124,7 +141,7 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
         when the calculation has no potential input of its own.
         """
         structure = self.ctx.inputs.structure
-        force_field = self.inputs.typing_force_field
+        force_field = self._typing_force_field()
         self.report(
             "system preset requires a typed structure: running the "
             f"'lammps.typing' calcfunction with force field {force_field.value!r}"

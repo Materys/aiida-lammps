@@ -29,7 +29,7 @@ from aiida_lammps.data.potential import (
     check_species,
     rescan_and_gate,
 )
-from aiida_lammps.parsers.utils import generate_lammps_structure
+from aiida_lammps.parsers.utils import atom_type_label_pairs, generate_lammps_structure
 from aiida_lammps.validation.presets import (
     augment_commands,
     field_default_context,
@@ -68,13 +68,55 @@ def _system_context_fields(system: dict[str, Any]) -> dict[str, Any]:
     for key, value in system.items():
         if key == "preset":
             continue
-        if isinstance(value, (str, int, float, bool)):
+        if isinstance(value, str | int | float | bool):
             context[f"system_{key}"] = value
         elif isinstance(value, list) and all(
-            isinstance(v, (str, int, float, bool)) for v in value
+            isinstance(v, str | int | float | bool) for v in value
         ):
             context[f"system_{key}"] = list(value)
     return context
+
+
+def _base_context(potential: Any = None, structure: Any = None) -> dict[str, Any]:
+    """The base injection-context keys, built once and shared by the namespace
+    validator (:meth:`LammpsBaseCalculation._validate_inputs`) and
+    :meth:`LammpsBaseCalculation._preset_context` (used by
+    ``prepare_for_submission``).
+
+    :param potential: the ``potential`` input node, or None when absent.
+    :param structure: the ``structure`` input node, or None when absent; when
+        given, the ``atom_type_labels`` key is added: ``[id, label]`` pairs for
+        the kinds' ``lammps_type`` properties, with ids assigned by the same
+        rule the structure writer uses (``type_order`` = the potential's
+        species when a potential is given), so ``labelmap atom ...`` aligns
+        with the rendered atom-type numbering.
+    """
+    context: dict[str, Any] = {
+        "structure_filename": STRUCTURE_FILENAME,
+        "potential_filename": POTENTIAL_FILENAME,
+        "control_filename": POTENTIAL_CONTROL_FILENAME,
+        "species": list(potential.species) if potential is not None else [],
+    }
+    if structure is not None:
+        type_order = list(potential.species) if potential is not None else None
+        context["atom_type_labels"] = atom_type_label_pairs(
+            structure, type_order=type_order
+        )
+    return context
+
+
+def _check_requires_ports(preset, inputs) -> None:
+    """Enforce the preset's declarative ``requires_ports``: every listed input
+    port must be present in ``inputs``.
+
+    :raises InputValidationError: naming the first missing port.
+    """
+    for port in preset.requires_ports:
+        if port not in inputs:
+            raise InputValidationError(
+                f"system preset {preset.name!r} requires the {port!r} input, but it was "
+                "not given; pass it or choose a preset that does not need it"
+            )
 
 
 def define_calc_outputs(spec) -> None:
@@ -349,17 +391,14 @@ class LammpsBaseCalculation(CalcJob):
         # command-list validation, so injected commands are schema-checked,
         # denylisted and sanitized like user commands
         system = value["system"].get_dict() if "system" in value else None
-        context = {
-            "structure_filename": STRUCTURE_FILENAME,
-            "potential_filename": POTENTIAL_FILENAME,
-            "control_filename": POTENTIAL_CONTROL_FILENAME,
-            "species": list(value["potential"].species) if "potential" in value else [],
-        }
+        potential = value.get("potential")
+        context = _base_context(potential, value.get("structure"))
         if system is not None:
             context.update(_system_context_fields(system))
         try:
             preset = resolve_system(system) if system is not None else None
             if preset is not None:
+                _check_requires_ports(preset, value)
                 context.update(field_default_context(preset, system))
             commands = parameters.get("commands")
             if preset is not None:
@@ -432,14 +471,9 @@ class LammpsBaseCalculation(CalcJob):
 
     def _preset_context(self, preset=None) -> dict[str, Any]:
         """Runtime values for ``{placeholder}`` tokens in preset command injections."""
-        context = {
-            "structure_filename": STRUCTURE_FILENAME,
-            "potential_filename": POTENTIAL_FILENAME,
-            "control_filename": POTENTIAL_CONTROL_FILENAME,
-            "species": list(self.inputs.potential.species)
-            if "potential" in self.inputs
-            else [],
-        }
+        potential = self.inputs.potential if "potential" in self.inputs else None
+        structure = self.inputs.structure if "structure" in self.inputs else None
+        context = _base_context(potential, structure)
         if "system" in self.inputs:
             system = self.inputs.system.get_dict()
             context.update(_system_context_fields(system))
@@ -476,8 +510,10 @@ class LammpsBaseCalculation(CalcJob):
         # preset semantic checks re-run at calc time (never trust validated-once state)
         system = self.inputs.system.get_dict() if "system" in self.inputs else None
         if system is not None:
+            preset = resolve_system(system)
+            _check_requires_ports(preset, self.inputs)
             validate_preset_inputs(
-                resolve_system(system),
+                preset,
                 system,
                 structure=self.inputs.structure,
                 potential=self.inputs.potential if "potential" in self.inputs else None,
@@ -552,8 +588,16 @@ class LammpsBaseCalculation(CalcJob):
             array_overrides["molecule_ids"] = infer_molecules(
                 self.inputs.structure
             ).molecule_ids
+        # atom-type ids follow the potential's species order when a potential is
+        # given, so pair_coeff * * <file> <species> aligns with the numbering
+        type_order = (
+            list(self.inputs.potential.species) if "potential" in self.inputs else None
+        )
         structure_content, _ = generate_lammps_structure(
-            self.inputs.structure, atom_style, array_overrides=array_overrides
+            self.inputs.structure,
+            atom_style,
+            array_overrides=array_overrides,
+            type_order=type_order,
         )
         with folder.open(STRUCTURE_FILENAME, "w") as handle:
             handle.write(structure_content)

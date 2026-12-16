@@ -66,6 +66,18 @@ docs = [
     "sphinx-autodoc2"
 ]
 
+# Optional typing backends for the 'lammps.typing' calcfunction (imports stay
+# lazy in aiida_lammps.typing; a missing package only fails typing with a
+# TypingError naming it). Install e.g. into the daemon profile's environment.
+typing = [
+    "foyer",
+    "openff-toolkit",
+    "openff-interchange",
+    "openff-forcefields",
+    "rdkit",
+    "parmed",
+]
+
 pre-commit = ['pre-commit~=4.0']
 
 [project.entry-points."aiida.calculations"]

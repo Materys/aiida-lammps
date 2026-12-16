@@ -36,6 +36,11 @@ KEY_SCAN_VERDICT = "scan_verdict"
 # symbol used for the species check, e.g. ``Kind('X', properties={'potential_symbol': 'Al'})``.
 KIND_POTENTIAL_SYMBOL_KEY = "potential_symbol"
 
+# Key in a Kind's ``properties`` (aiida-core fork) carrying the per-site partial
+# charge; the structure writer falls back to it when the structure has no
+# 'charges' named array (before ``charge_dict``, then 0.0).
+KIND_CHARGE_KEY = "charge"
+
 
 class LammpsPotentialData(orm.SinglefileData):
     """A LAMMPS potential file with scan metadata (v2)."""

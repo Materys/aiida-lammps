@@ -286,7 +286,10 @@ def test_hash_collision_guard_splits_non_isomorphic_molecules(aiida_profile):
     )
     bonds = water_bonds(0) + ethanol_bonds(3) + water_bonds(12)
     structure = make_structure(atoms, bonds=bonds)
-    collide = lambda structure, atoms, inference: "COLLISION"
+
+    def collide(structure, atoms, inference):
+        return "COLLISION"
+
     grouping = topology.group_molecules_by_similarity(structure, signature_fn=collide)
     # two waters share a category, ethanol gets its own despite the colliding signature
     assert grouping.category_ids.tolist() == [0, 1, 0]

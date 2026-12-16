@@ -54,6 +54,8 @@ _SPEC_KEYS = frozenset(
         "is_mlip",
         "requires_bonds",
         "requires_typed",
+        "requires_ports",
+        "default_force_field",
         "command_injections",
         "validate",
         "field_defaults",
@@ -87,6 +89,8 @@ class SystemPreset:
     is_mlip: bool = False
     requires_bonds: bool = False
     requires_typed: bool = False
+    requires_ports: tuple[str, ...] = ()
+    default_force_field: str | None = None
     command_injections: tuple[CommandInjection, ...] = ()
     validate_hook: Callable[..., Any] | None = None
     field_defaults: Mapping[str, Any] = field(default_factory=dict)
@@ -127,6 +131,12 @@ class SystemPreset:
         if atom_style is not None and not isinstance(atom_style, str):
             raise ValidationError(
                 f"System preset {name!r} ({source}): 'atom_style' must be a string or null, got {atom_style!r}"
+            )
+
+        default_force_field = spec.get("default_force_field")
+        if default_force_field is not None and not isinstance(default_force_field, str):
+            raise ValidationError(
+                f"System preset {name!r} ({source}): 'default_force_field' must be a string or null, got {default_force_field!r}"
             )
 
         allow = spec.get("pair_style_allow")
@@ -196,6 +206,8 @@ class SystemPreset:
             is_mlip=bool(spec.get("is_mlip", False)),
             requires_bonds=bool(spec.get("requires_bonds", False)),
             requires_typed=bool(spec.get("requires_typed", False)),
+            requires_ports=_str_tuple("requires_ports"),
+            default_force_field=default_force_field,
             command_injections=tuple(injections),
             validate_hook=validate_hook,
             field_defaults=dict(field_defaults),
@@ -322,15 +334,23 @@ def resolve_injection_args(
                     f"{key!r}, which is not provided; available: {sorted(context)}"
                 )
             value = context[key]
-            if isinstance(value, (list, tuple)):
-                out.extend(str(v) for v in value)
+            if isinstance(value, list | tuple):
+                if value and all(
+                    isinstance(v, list | tuple) and len(v) == 2 for v in value
+                ):
+                    # a list of (id, label) pairs (e.g. atom_type_labels)
+                    # flattens into separate args: [1, "CT"], [2, "HC"] -> 1 CT 2 HC
+                    for pair in value:
+                        out.extend(str(v) for v in pair)
+                else:
+                    out.extend(str(v) for v in value)
             else:
                 out.append(str(value))
         elif "{" in arg:
             flat = {
                 k: (
                     " ".join(str(v) for v in val)
-                    if isinstance(val, (list, tuple))
+                    if isinstance(val, list | tuple)
                     else str(val)
                 )
                 for k, val in context.items()
@@ -410,8 +430,13 @@ def augment_commands(
     return [*normalized[:pos], *injected, *normalized[pos:]]
 
 
-def _style_matches(style: str, rules: tuple[str, ...]) -> bool:
-    """A pair style matches a rule on equality or as a ``rule/...`` / ``rule ...`` prefix."""
+def style_matches(style: str, rules: tuple[str, ...]) -> bool:
+    """A pair style matches a rule on equality or as a ``rule/...`` / ``rule ...`` prefix.
+
+    Shared by the registry (:func:`validate_preset_inputs`) and the bundled preset
+    hooks, so accelerator suffixes (``/omp``, ``/gpu``, ``/kk``) and styles with
+    extra tokens (``lj/cut 2.5``) match consistently everywhere.
+    """
     return any(
         style == rule or style.startswith((rule + "/", rule + " ")) for rule in rules
     )
@@ -479,12 +504,12 @@ def validate_preset_inputs(
             )
     style = _pair_style_of(commands, potential)
     if style is not None:
-        if preset.pair_style_deny and _style_matches(style, preset.pair_style_deny):
+        if preset.pair_style_deny and style_matches(style, preset.pair_style_deny):
             raise InputValidationError(
                 f"system preset {preset.name!r} forbids pair_style {style!r} "
                 f"(deny list: {list(preset.pair_style_deny)})"
             )
-        if preset.pair_style_allow is not None and not _style_matches(
+        if preset.pair_style_allow is not None and not style_matches(
             style, preset.pair_style_allow
         ):
             raise InputValidationError(

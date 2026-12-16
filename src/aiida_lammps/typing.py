@@ -79,6 +79,7 @@ field.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import contextlib
 from dataclasses import dataclass
 import io
 from typing import Any
@@ -736,13 +737,12 @@ def _serialize_force_field(obj, hints=("to_xml", "to_string")) -> bytes:
 
 def _try_serialize(fn) -> bytes | None:
     """Call ``fn()`` and return its output as bytes, or None on any failure."""
-    try:
+    out = None
+    with contextlib.suppress(Exception):
         out = fn()
-    except Exception:  # noqa: BLE001 - any failure just tries the next hint
-        return None
     if isinstance(out, str):
         return out.encode()
-    if isinstance(out, (bytes, bytearray)):
+    if isinstance(out, bytes | bytearray):
         return bytes(out)
     return None
 
@@ -844,16 +844,12 @@ def _lammps_data_text_from_parmed(struct) -> str:
     from parmed.lammps import LammpsDataFile
 
     buf = io.StringIO()
-    try:
+    with contextlib.suppress(Exception):
         LammpsDataFile.write(struct, buf)
         return buf.getvalue()
-    except Exception:  # noqa: BLE001, S110 - try the next API shape
-        pass
-    try:
+    with contextlib.suppress(Exception):
         LammpsDataFile.from_structure(struct).write(buf)
         return buf.getvalue()
-    except Exception:  # noqa: BLE001, S110 - fall back to Structure.save
-        pass
     import os
     import tempfile
 
@@ -904,12 +900,10 @@ def _backend_foyer_oplsaa(structure, atoms, inference) -> ForceFieldResult:
     # coeff file: extract the * Coeffs sections of the engine's LAMMPS export
     # (lazy and best effort: a missing export engine never fails typing)
     coeff_file = b""
-    try:
+    with contextlib.suppress(Exception):
         sections = extract_coeff_sections(_lammps_data_text_from_parmed(typed))
         if sections:
             coeff_file = render_coeff_file(sections)
-    except Exception:  # noqa: BLE001 - coeff extraction is optional
-        coeff_file = b""
     bonded_types = _parmed_bonded_types(typed, inference, derived, atoms)
     return ForceFieldResult(
         np.asarray(labels, dtype=object),
@@ -988,11 +982,10 @@ def _backend_openff_smirnoff(structure, atoms, inference) -> ForceFieldResult:
         ("impropers", "Improper"),
     ):
         label_by_key: dict = {}
-        try:
+        matches = {}
+        with contextlib.suppress(Exception):
             handler = force_field.get_parameter_handler(handler_name)
             matches = handler.find_matches(openff_topology)
-        except Exception:  # noqa: BLE001 - handler absent: kind stays untyped
-            matches = {}
         for indices, parameter in matches.items():
             key = topology.canonical_key(kind, [atoms[int(i)] for i in indices])
             label_by_key[key] = str(parameter.smirks)
@@ -1005,7 +998,7 @@ def _backend_openff_smirnoff(structure, atoms, inference) -> ForceFieldResult:
     # coeff file: extract the * Coeffs sections of the engine's own LAMMPS
     # export (openff-interchange Interchange.to_lammps); lazy and best effort
     coeff_file = b""
-    try:
+    with contextlib.suppress(Exception):
         import os
         import tempfile
 
@@ -1027,8 +1020,6 @@ def _backend_openff_smirnoff(structure, atoms, inference) -> ForceFieldResult:
                 coeff_file = render_coeff_file(sections)
         finally:
             os.unlink(path)
-    except Exception:  # noqa: BLE001 - coeff extraction is optional
-        coeff_file = b""
     return ForceFieldResult(
         np.asarray(labels, dtype=object),
         charges,
