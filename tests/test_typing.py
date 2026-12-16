@@ -814,7 +814,7 @@ def test_default_pair_style_is_family_aware():
     assert _default_pair_style("smirnoff") == "lj/cut/coul/long"
     assert _default_pair_style("smirnoff:openff-2.2.0") == "lj/cut/coul/long"
     assert _default_pair_style("sage") == "lj/cut/coul/long"
-    assert _default_pair_style("gaff2") == "lj/cut/coul/long"
+    assert _default_pair_style("gaff2") == "lj/cut"  # bare GAFF XML has q=0
     assert _default_pair_style("amber14") == "lj/cut/coul/long"
 
 

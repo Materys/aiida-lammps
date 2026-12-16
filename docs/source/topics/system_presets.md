@@ -91,8 +91,8 @@ potential = result["potential"] # LammpsPotentialData carrying the force-field f
   `"charmm36"`/`"charmm36m"`, `"amber03"`/`"amber10"`/`"amber99sb"`/`"amber99sbildn"`,
   `"uff"`, `"dreiding"` (OpenMM XML via Foyer; amoeba2013/eef1/absinth are polarizable or
   implicit-solvent and deliberately not registered), `"smirnoff99frosst"`, `"gaff"`/`"gaff2"`/`"gaff-2.2"` (GAFF2 via the
-  `openmmforcefields` package — bare GAFF XML types atoms with q=0; AM1-BCC charges need
-  AmberTools' `antechamber`, register a custom backend for that), `"trappe"` (united-atom,
+  `openmmforcefields` package — bare GAFF XML types atoms with q=0 (charge-free, `lj/cut`);
+  AM1-BCC charges need AmberTools' `antechamber`, register a custom backend for that), `"trappe"` (united-atom,
   q=0), `"espaloma"` (ML, via `openff-esp`). Versioned offxml names depend on the installed `openff-forcefields` package;
   `uff`/`dreiding`/`amber14`/`charmm36` on the installed `openmm` package. Dynamic families (parameter files loaded lazily, only when used):
   `"smirnoff:<offxml-name>"` / `"openff:<offxml-name>"` for ANY offxml shipped by
@@ -104,9 +104,10 @@ potential = result["potential"] # LammpsPotentialData carrying the force-field f
   `oplsaa`, `openmm-data:<rel>` for the openmm app-data dir (amber14, charmm36, dreiding,
   uff), `ommff:<xml>` for the openmmforcefields package (gaff-2.x), or a plain path), and
   `"espaloma:<model>"` (best effort, via `openff-esp`; register a custom backend with
-  `register_force_field` for full control). Charge-free FFs (UFF, Dreiding, TraPPE) yield
-  q=0 and pair with `atom_style molecular` presets; check each parameter file's license
-  before redistributing it.
+  `register_force_field` for full control). Charge-free FFs — `trappe`, `uff`, `dreiding`, and bare `gaff*` XML — yield q=0 (default
+  pair style `lj/cut`, pair with `atom_style molecular` presets); all other registered FFs
+  carry charges (`lj/cut/coul/long` or `lj/charmm/coul/long`, pair with `atom_style full`).
+  Check each parameter file's license before redistributing it.
 - **grouped typing**: molecules are inferred from `bonds` and bucketed by topological similarity
   (Weisfeiler-Lehman signature + explicit isomorphism check), and the force field runs **once per
   category** on the category representative; per-atom results are back-mapped to all members through
