@@ -18,6 +18,7 @@ from aiida import orm
 import numpy as np
 import pytest
 
+from aiida_lammps import topology
 from aiida_lammps import typing as typing_mod
 from aiida_lammps.data.potential import LammpsPotentialData
 from aiida_lammps.typing import (
@@ -720,3 +721,44 @@ def test_typed_output_kind_properties_and_labels_section(aiida_profile):
     # no bare int ids as labels: every label is a real FF label (element+coordination)
     for type_id, label in pairs:
         assert label[0] in ("C", "H", "O"), f"label {label!r} is not an FF label"
+
+
+def test_force_field_name_resolution_dynamic_families():
+    from aiida_lammps.typing import get_force_field_backend
+
+    for name in (
+        "opls-aa",
+        "smirnoff",
+        "smirnoff:openff-2.2.0",
+        "openff:openff-1.5.1",
+        "foyer:uff",
+        "foyer:/usr/share/openmm/app/data/amber14/protein.ff14SB.xml",
+        "trappe",
+        "espaloma:latest",
+    ):
+        assert callable(get_force_field_backend(name)), name
+    with pytest.raises(TypingError, match="unknown force field"):
+        get_force_field_backend("no-such-ff")
+
+
+def test_backends_are_lazy_engines_imported_only_on_use(monkeypatch):
+    """Resolving a backend must not import the engine packages or parse parameter files."""
+    import sys
+
+    from aiida_lammps.typing import get_force_field_backend
+
+    for name in ("smirnoff:openff-2.2.0", "foyer:uff", "opls-aa"):
+        get_force_field_backend(name)
+    assert "foyer" not in sys.modules
+    assert not any(m.startswith("openff") for m in sys.modules)
+
+    # block the engines: calling the resolved backend must raise a clear TypingError
+    monkeypatch.setitem(sys.modules, "openff.toolkit", None)
+    monkeypatch.setitem(sys.modules, "foyer", None)
+    structure = make_structure(ethanol_atoms([0.0, 0.0, 0.0]), bonds=ethanol_bonds(0))
+    inference = topology.infer_molecules(structure)
+    atoms = list(range(len(structure.sites)))
+    with pytest.raises(TypingError, match="openff-toolkit"):
+        get_force_field_backend("smirnoff:openff-2.2.0")(structure, atoms, inference)
+    with pytest.raises(TypingError, match="foyer"):
+        get_force_field_backend("foyer:uff")(structure, atoms, inference)
