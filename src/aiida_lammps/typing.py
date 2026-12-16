@@ -220,6 +220,14 @@ def _openmm_data_path(rel: str) -> str:
     return os.path.join(os.path.dirname(openmm.app.data.__file__), rel)
 
 
+def _openmmforcefields_xml(name: str) -> str:
+    """Resolve an XML shipped by the ``openmmforcefields`` package (GAFF2, CHARMM, ...)
+    lazily via importlib.resources."""
+    import importlib.resources
+
+    return str(importlib.resources.files("openmmforcefields") / name)
+
+
 @functools.lru_cache(maxsize=None)
 def _load_foyer_force_field(ff_spec: str):
     """Build a Foyer ForceField. LAZY: imports foyer and parses the XML only on first
@@ -254,7 +262,8 @@ def get_force_field_backend(name: str) -> ForceFieldBackend:
       ``openff-2.x``, Parsley ``openff-1.x``, ... shipped by ``openff-forcefields``);
       default ``openff-2.1.0``.
     - ``foyer:<spec>``: any OpenMM XML force field (foyer builtin name like ``oplsaa``,
-      or a path to an XML, e.g. ``foyer:/usr/share/openmm/amber14/protein.ff14SB.xml``).
+      a path to an XML, ``openmm-data:<rel>`` for openmm's app-data dir,
+      ``ommff:<xml>`` for the openmmforcefields package, e.g. GAFF2).
     - ``espaloma:<model>``: ML force field via ``openff-esp`` (best effort; register a
       custom backend with :func:`register_force_field` for full control).
 
@@ -1208,5 +1217,10 @@ register_force_field(
     ),
 )
 register_force_field("charmm36", _make_foyer_backend("openmm-data:charmm36.xml"))
+# GAFF/GAFF2 XML ships in the openmmforcefields package (not core openmm); charges come
+# from antechamber (AmberTools) — the bare XML types atoms with q=0 unless combined with it
+register_force_field("gaff", _make_foyer_backend("ommff:gaff-2.4.xml"))
+register_force_field("gaff2", _make_foyer_backend("ommff:gaff-2.4.xml"))
+register_force_field("gaff-2.2", _make_foyer_backend("ommff:gaff-2.2.xml"))
 register_force_field("trappe", _backend_trappe)
 register_force_field("espaloma", _make_espaloma_backend("latest"))
