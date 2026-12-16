@@ -14,7 +14,7 @@ listing them and suggesting the alternative force field.
 
 **Blocked by:** 03 (molecule inference and similarity grouping)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] Stubbed force-field backend: box of N identical chains -> backend invoked exactly once per category (assert call count), all chains receive identical `typing`/`charges`
 - [ ] Input structure already carrying a `typing` array -> passed through untouched (no backend call)
@@ -22,3 +22,7 @@ listing them and suggesting the alternative force field.
 - [ ] Atom the FF cannot type -> error naming the untyped atoms and the alternative FF
 - [ ] Optional integration test (ethanol through real Foyer OPLS-AA) gated behind the `[typing]` extra
 - [ ] Unit tests run in CI without Foyer/OpenFF installed (stub backend, seam 3)
+
+---
+
+**Resolution (ticket 04):** Implemented in ticket 04 slice: `lammps.typing` calcfunction with injectable `FORCE_FIELD_BACKENDS`, grouped typing (one backend call per similarity category, isomorphism back-map), skip-if-`typing`-present passthrough, stubbed-backend tests in tests/test_typing.py.

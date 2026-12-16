@@ -11,7 +11,7 @@ per-category grouping. No bonds are ever inferred from coordinates — bonds are
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] Water/ethanol box with known bonds -> expected `molecule_ids` per atom
 - [ ] N identical chains (polystyrene-like) -> exactly one similarity bucket; isomorphism mapping to each member is a valid graph isomorphism
@@ -19,3 +19,7 @@ per-category grouping. No bonds are ever inferred from coordinates — bonds are
 - [ ] Structure without a `bonds` array -> all molecule IDs 0, no error
 - [ ] Molecules crossing periodic boundaries are unwrapped correctly (minimum image)
 - [ ] Unit tests assert on arrays/ids only, not internals
+
+---
+
+**Resolution (ticket 03):** Implemented in ticket 03 slice: `topology.infer_molecules` (connected components, 1-based molecule ids, minimum-image unwrapping) and `group_molecules_by_similarity` (WL signatures + VF2-style isomorphism guard) with pure-function tests in tests/test_topology.py.

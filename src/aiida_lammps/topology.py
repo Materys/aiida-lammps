@@ -30,21 +30,53 @@ isomorphism check so that non-isomorphic members of a hash-colliding bucket
 are split out. For every molecule it also returns the atom-index mapping from
 its category representative, which ticket 04 uses to back-assign per-atom
 typing results.
+
+:func:`derive_angles` / :func:`derive_dihedrals` / :func:`derive_impropers`
+(and the combined :func:`derive_topology`) derive the higher bonded topology
+as graph paths of length 2/3/4 over the ``bonds`` array, with canonical
+entry ordering matching the LAMMPS data-file conventions (angle vertex in the
+middle, dihedral end atoms ascending, improper central atom first).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+from itertools import combinations
 
 import numpy as np
 
 BONDS_ARRAY = "bonds"
 BOND_TYPES_ARRAY = "bond_types"
+ANGLES_ARRAY = "angles"
+ANGLE_TYPES_ARRAY = "angle_types"
+DIHEDRALS_ARRAY = "dihedrals"
+DIHEDRAL_TYPES_ARRAY = "dihedral_types"
+IMPROPERS_ARRAY = "impropers"
+IMPROPER_TYPES_ARRAY = "improper_types"
 MOLECULE_IDS_ARRAY = "molecule_ids"
 
 #: Bond label used when the structure carries no ``bond_types`` array.
 DEFAULT_BOND_ORDER = 1.0
+
+#: The four topology entry kinds derived from the bonds graph.
+TOPOLOGY_KINDS = ("bonds", "angles", "dihedrals", "impropers")
+
+#: Topology kind -> connectivity named array on the StructureData.
+TOPOLOGY_ARRAYS = {
+    "bonds": BONDS_ARRAY,
+    "angles": ANGLES_ARRAY,
+    "dihedrals": DIHEDRALS_ARRAY,
+    "impropers": IMPROPERS_ARRAY,
+}
+
+#: Topology kind -> per-entry type named array on the StructureData.
+TOPOLOGY_TYPE_ARRAYS = {
+    "bonds": BOND_TYPES_ARRAY,
+    "angles": ANGLE_TYPES_ARRAY,
+    "dihedrals": DIHEDRAL_TYPES_ARRAY,
+    "impropers": IMPROPER_TYPES_ARRAY,
+}
 
 
 @dataclass(frozen=True)
@@ -273,6 +305,148 @@ def get_molecule_ids(structure) -> np.ndarray:
     (only possible before the node is stored).
     """
     return infer_molecules(structure).molecule_ids
+
+
+# ---------------------------------------------------------------------------
+# bonded-topology derivation (angles/dihedrals/impropers from the bonds graph)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DerivedTopology:
+    """Angles/dihedrals/impropers derived from a bonds array.
+
+    All arrays are 0-based global atom indices with canonical ordering:
+
+    - ``angles``: ``(M, 3)`` entries ``(a, c, b)`` with ``c`` the central atom
+      (LAMMPS angle convention: atom2 of the triplet is the vertex) and
+      ``a < b``;
+    - ``dihedrals``: ``(M, 4)`` entries ``(a, b, c, d)`` over the bonds
+      ``a-b``, ``b-c``, ``c-d`` with the two end atoms ordered ``a < d``
+      (reversing a dihedral gives the same entry);
+    - ``impropers``: ``(M, 4)`` entries ``(i, a, b, c)`` with ``i`` the
+      central atom listed first (LAMMPS improper convention: the first atom is
+      the central/out-of-plane atom) and ``a < b < c`` its three neighbors.
+    """
+
+    angles: np.ndarray
+    dihedrals: np.ndarray
+    impropers: np.ndarray
+
+
+def _adjacency(bonds: np.ndarray, n_atoms: int) -> list[set[int]]:
+    adjacency: list[set[int]] = [set() for _ in range(n_atoms)]
+    for i, j in bonds:
+        adjacency[int(i)].add(int(j))
+        adjacency[int(j)].add(int(i))
+    return adjacency
+
+
+def derive_angles(bonds, n_atoms: int) -> np.ndarray:
+    """Derive all angles as graph paths of length 2 over the bonds array.
+
+    For every atom ``c`` and every pair of its bonded neighbors ``a < b``
+    one angle ``(a, c, b)`` is emitted (LAMMPS convention: the middle entry
+    is the central atom). Returns an ``(M, 3)`` int64 array, sorted.
+    """
+    bonds = normalize_bonds(bonds, n_atoms)
+    adjacency = _adjacency(bonds, n_atoms)
+    angles: list[tuple[int, int, int]] = []
+    for center in range(n_atoms):
+        neighbors = sorted(adjacency[center])
+        for x in range(len(neighbors)):
+            for y in range(x + 1, len(neighbors)):
+                angles.append((neighbors[x], center, neighbors[y]))
+    return np.asarray(angles, dtype=np.int64).reshape(-1, 3)
+
+
+def derive_dihedrals(bonds, n_atoms: int) -> np.ndarray:
+    """Derive all dihedrals as graph paths of length 3 over the bonds array.
+
+    For every bond ``b-c`` (taken once, ``b < c``) and every neighbor
+    ``a`` of ``b`` (``a != c``) and ``d`` of ``c`` (``d != b, d != a``) one
+    dihedral over the path ``a-b-c-d`` is emitted, canonically ordered so the
+    two end atoms satisfy ``a < d``. Returns an ``(M, 4)`` int64 array,
+    sorted.
+    """
+    bonds = normalize_bonds(bonds, n_atoms)
+    adjacency = _adjacency(bonds, n_atoms)
+    seen: set[tuple[int, int, int, int]] = set()
+    dihedrals: list[tuple[int, int, int, int]] = []
+    for b in range(n_atoms):
+        for c in sorted(adjacency[b]):
+            if c < b:
+                continue  # each central bond only once
+            for a in sorted(adjacency[b]):
+                if a == c:
+                    continue
+                for d in sorted(adjacency[c]):
+                    if d in (b, a):
+                        continue
+                    entry = (a, b, c, d) if a < d else (d, c, b, a)
+                    if entry in seen:
+                        continue
+                    seen.add(entry)
+                    dihedrals.append(entry)
+    dihedrals.sort()
+    return np.asarray(dihedrals, dtype=np.int64).reshape(-1, 4)
+
+
+def derive_impropers(bonds, n_atoms: int) -> np.ndarray:
+    """Derive all impropers from the bonds array.
+
+    Every atom ``i`` with at least three bonded neighbors contributes one
+    improper per combination of three neighbors: ``(i, a, b, c)`` with the
+    central atom ``i`` listed first (LAMMPS improper convention) and
+    ``a < b < c``. Returns an ``(M, 4)`` int64 array, sorted.
+    """
+    bonds = normalize_bonds(bonds, n_atoms)
+    adjacency = _adjacency(bonds, n_atoms)
+    impropers: list[tuple[int, int, int, int]] = []
+    for center in range(n_atoms):
+        neighbors = sorted(adjacency[center])
+        if len(neighbors) < 3:
+            continue
+        for combo in combinations(neighbors, 3):
+            impropers.append((center, *combo))
+    impropers.sort()
+    return np.asarray(impropers, dtype=np.int64).reshape(-1, 4)
+
+
+def derive_topology(bonds, n_atoms: int) -> DerivedTopology:
+    """Derive angles, dihedrals and impropers from a bonds array (see the
+    individual :func:`derive_angles` / :func:`derive_dihedrals` /
+    :func:`derive_impropers` docstrings for the canonical ordering)."""
+    return DerivedTopology(
+        angles=derive_angles(bonds, n_atoms),
+        dihedrals=derive_dihedrals(bonds, n_atoms),
+        impropers=derive_impropers(bonds, n_atoms),
+    )
+
+
+def canonical_key(kind: str, atoms) -> tuple:
+    """Canonical hashable key of one topology entry of ``kind``.
+
+    ``kind`` is one of ``'bonds'``/``'angles'``/``'dihedrals'``/``'impropers'``
+    and ``atoms`` the entry's atom indices in any equivalent ordering; the
+    returned tuple is identical for all orderings LAMMPS treats as the same
+    entry (bond ends swapped, dihedral reversed, improper rotated). For
+    impropers the first atom is taken as the central atom (our convention).
+    """
+    a = [int(x) for x in atoms]
+    if kind == "bonds":
+        return (min(a), max(a))
+    if kind == "angles":
+        return (min(a[0], a[2]), a[1], max(a[0], a[2]))
+    if kind == "dihedrals":
+        if a[0] > a[3]:
+            a = [a[3], a[2], a[1], a[0]]
+        return tuple(a)
+    if kind == "impropers":
+        return (a[0], *sorted(a[1:4]))
+    raise ValueError(
+        f"unknown topology kind {kind!r}; expected one of {TOPOLOGY_KINDS}"
+    )
 
 
 # ---------------------------------------------------------------------------

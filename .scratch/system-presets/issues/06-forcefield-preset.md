@@ -11,7 +11,7 @@ charges. Injected commands pass through the full validation pipeline (ticket 01 
 
 **Blocked by:** 01 (registry), 02 (molecular/full writer), 04 (typing calcfunction)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] Typed structure + bonds + FF potential -> golden `input.in` with the injected setup commands, and golden full-style `structure.dat` (q column, molecule IDs, Bonds/… sections)
 - [ ] Untyped structure -> `InputValidationError` naming `lammps.typing`
@@ -19,3 +19,7 @@ charges. Injected commands pass through the full validation pipeline (ticket 01 
 - [ ] Missing `bonds` array -> `InputValidationError` naming the array
 - [ ] `labelmap` + `Atom Type Labels` rendered from `lammps_type` kind properties
 - [ ] Golden tests (seam 1) + validator tests (seam 2)
+
+---
+
+**Resolution (ticket 06):** Implemented in ticket 06 slice: bundled `forcefield` preset (atom_style full, requires_bonds/requires_typed, special_bonds field default charmm, pair_modify mix geometric, kspace_style pppm, FF-vs-MLIP hook) with golden tests in tests/test_preset_forcefield.py.
