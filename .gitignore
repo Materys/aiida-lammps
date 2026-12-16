@@ -5,7 +5,7 @@ postgres*.log
 example_inputs/
 pytest_workdir/
 
-
+__pycache__
 *.pyc
 *~
 *.swp
