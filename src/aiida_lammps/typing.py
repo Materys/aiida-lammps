@@ -998,19 +998,26 @@ def _representative_rdkit(structure, atoms, inference):
     return mol
 
 
-def _backend_openff_smirnoff(structure, atoms, inference) -> ForceFieldResult:
-    """SMIRNOFF (OpenFF, Sage) via the OpenFF toolkit (lazy import; ``[typing]`` extra)."""
+def _backend_openff_smirnoff(
+    structure, atoms, inference, ff_name: str = DEFAULT_OPENFF_FORCE_FIELD
+) -> ForceFieldResult:
+    """Any SMIRNOFF offxml via the OpenFF toolkit (lazy import; ``[typing]`` extra).
+
+    ``ff_name`` is any offxml shipped by ``openff-forcefields`` (Sage ``openff-2.x``,
+    Parsley ``openff-1.x``, ...) or a path to one; default Sage ``openff-2.1.0``.
+    """
     try:
-        from openff.toolkit import ForceField, Molecule
+        from openff.toolkit import Molecule  # noqa: F401
     except ImportError as exc:
         raise TypingError(
-            "force field 'smirnoff' requires the optional 'openff-toolkit' package; install the "
-            "typing extra (`pip install 'aiida-lammps[typing]'`) into the Python environment of "
-            "the profile running this calcfunction (the daemon profile for daemon workers)"
+            f"force field {ff_name!r} (smirnoff) requires the optional 'openff-toolkit' and "
+            "'openff-forcefields' packages; install the typing extra "
+            "(`pip install 'aiida-lammps[typing]'`) into the Python environment of the "
+            "profile running this calcfunction (the daemon profile for daemon workers)"
         ) from exc
     rdkit_mol = _representative_rdkit(structure, atoms, inference)
     molecule = Molecule.from_rdkit(rdkit_mol, allow_undefined_stereo=True)
-    force_field = ForceField("openff-2.1.0.offxml")  # Sage
+    force_field = _load_openff_force_field(ff_name)
     openff_topology = molecule.to_topology()
 
     # per-atom vdW SMIRKS label; atoms covered by no match stay None (untyped)
