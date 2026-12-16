@@ -815,6 +815,8 @@ def test_default_pair_style_is_family_aware():
     assert _default_pair_style("smirnoff:openff-2.2.0") == "lj/cut/coul/long"
     assert _default_pair_style("sage") == "lj/cut/coul/long"
     assert _default_pair_style("gaff2") == "lj/cut"  # bare GAFF XML has q=0
+    assert _default_pair_style("gaff-bcc") == "lj/cut/coul/long"  # antechamber charges
+    assert _default_pair_style("gaff2-resp") == "lj/cut/coul/long"
     assert _default_pair_style("amber14") == "lj/cut/coul/long"
 
 
@@ -834,3 +836,19 @@ def test_make_potential_uses_family_default_pair_style():
     # a backend-reported pair style always wins
     node = _make_potential("uff", b"# ff\n", "lj/cut/coul/long", structure, {"1": "c3"})
     assert node.pair_style == "lj/cut/coul/long"
+
+
+def test_gaff_bcc_requires_ambertools(monkeypatch):
+    """gaff-bcc raises a clear TypingError when antechamber/parmchk2 are not on PATH."""
+    import shutil
+    import sys
+
+    from aiida_lammps.typing import get_force_field_backend
+
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    structure = make_structure(ethanol_atoms([0.0, 0.0, 0.0]), bonds=ethanol_bonds(0))
+    inference = topology.infer_molecules(structure)
+    backend = get_force_field_backend("gaff-bcc")
+    with pytest.raises(TypingError, match="AmberTools"):
+        backend(structure, list(range(len(structure.sites))), inference)
+    assert "parmed" not in sys.modules

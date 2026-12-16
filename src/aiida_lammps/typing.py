@@ -83,6 +83,7 @@ import contextlib
 from dataclasses import dataclass
 import functools
 import io
+import os
 from typing import Any
 
 from aiida import orm
@@ -155,7 +156,7 @@ def _default_pair_style(ff_name: str) -> str:
     if ff_name in DEFAULT_PAIR_STYLES:
         return DEFAULT_PAIR_STYLES[ff_name]
     base = ff_name.split(":")[-1].lower()
-    if base.startswith(_CHARGE_FREE_PREFIXES):
+    if base.startswith(_CHARGE_FREE_PREFIXES) and not base.endswith(("-bcc", "-resp")):
         return "lj/cut"
     if base.startswith("charmm"):
         return "lj/charmm/coul/long"
@@ -1146,6 +1147,142 @@ def _backend_openff_smirnoff(
     )
 
 
+def _parse_mol2_atoms(text: str) -> list[tuple[str, float]]:
+    """(gaff atom type, charge) per atom from a mol2 ``@<TRIPOS>ATOM`` block, in order."""
+    lines = text.splitlines()
+    try:
+        start = (
+            next(i for i, ln in enumerate(lines) if ln.strip() == "@<TRIPOS>ATOM") + 1
+        )
+    except StopIteration:
+        raise TypingError(
+            "antechamber produced no @<TRIPOS>ATOM block in the mol2 output"
+        )
+    out = []
+    for ln in lines[start:]:
+        if ln.strip().startswith("@<TRIPOS>"):
+            break
+        parts = ln.split()
+        if len(parts) >= 8:
+            out.append((parts[4], float(parts[7])))
+    return out
+
+
+def _backend_gaff_bcc(
+    structure,
+    atoms,
+    inference,
+    gaff_version: str = "gaff-2.4.xml",
+    charge_method: str = "bcc",
+) -> ForceFieldResult:
+    """GAFF2 WITH per-molecule charges via AmberTools (lazy; needs ``antechamber`` and
+    ``parmchk2`` on PATH — install AmberTools via conda; parmed optional, for coeffs).
+
+    Pipeline: RDKit molecule from the bonds array (3D coords from the unwrapped
+    representative) -> PDB -> ``antechamber -at gaff2 -c <charge_method>`` -> mol2 with
+    GAFF types + AM1-BCC/RESP charges -> ``parmchk2`` -> frcmod -> parmed LAMMPS export ->
+    coeff sections. Unlike the bare-XML ``gaff`` aliases, this yields real charges.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    antechamber = shutil.which("antechamber")
+    parmchk2 = shutil.which("parmchk2")
+    if not antechamber or not parmchk2:
+        raise TypingError(
+            f"force field 'gaff-bcc' requires AmberTools on PATH (antechamber, parmchk2); "
+            "install via `conda install -c conda-forge ambertools`. For charge-free GAFF "
+            "use the 'gaff'/'gaff2' aliases (bare XML, q=0) instead."
+        )
+    from rdkit import Chem
+
+    atoms = [int(a) for a in atoms]
+    rdkit_mol = _representative_rdkit(structure, atoms, inference)
+    conf = Chem.Conformer(len(atoms))
+    unwrapped = inference.unwrapped_positions
+    for k, a in enumerate(atoms):
+        conf.SetAtomPosition(k, [float(x) for x in unwrapped[a]])
+    rdkit_mol.RemoveAllConformers()
+    rdkit_mol.AddConformer(conf)
+    gaff_at = "gaff2" if "2" in gaff_version else "gaff"
+
+    with tempfile.TemporaryDirectory() as td:
+        pdb_path = f"{td}/rep.pdb"
+        mol2_path = f"{td}/rep.mol2"
+        frcmod_path = f"{td}/rep.frcmod"
+        Chem.MolToPDBFile(rdkit_mol, pdb_path)
+        res = subprocess.run(
+            [
+                antechamber,
+                "-i",
+                pdb_path,
+                "-fi",
+                "pdb",
+                "-o",
+                mol2_path,
+                "-fo",
+                "mol2",
+                "-c",
+                charge_method,
+                "-at",
+                gaff_at,
+                "-nc",
+                "0",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0 or not os.path.exists(mol2_path):
+            raise TypingError(
+                f"antechamber failed (rc={res.returncode}): {res.stderr[-500:]}"
+            )
+        subprocess.run(
+            [
+                parmchk2,
+                "-i",
+                mol2_path,
+                "-f",
+                "mol2",
+                "-o",
+                frcmod_path,
+                "-s",
+                "2" if gaff_at == "gaff2" else "1",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        with open(mol2_path, encoding="utf8") as handle:
+            typed_atoms = _parse_mol2_atoms(handle.read())
+        if len(typed_atoms) != len(atoms):
+            raise TypingError(
+                f"antechamber returned {len(typed_atoms)} atoms for a {len(atoms)}-atom "
+                "representative; atom order was not preserved"
+            )
+        labels = [t for t, _q in typed_atoms]
+        charges = np.asarray([q for _t, q in typed_atoms], dtype=np.float64)
+        # coeff file: parmed AMBER -> LAMMPS export, best effort (parmed optional)
+        coeff_file = b""
+        with contextlib.suppress(Exception):
+            import parmed
+
+            struct = parmed.load_file(mol2_path)
+            struct.load_parameters(parmed.load_file(frcmod_path))
+            sections = extract_coeff_sections(_lammps_data_text_from_parmed(struct))
+            if sections:
+                coeff_file = render_coeff_file(sections)
+        return ForceFieldResult(
+            np.asarray(labels, dtype=object),
+            charges,
+            open(mol2_path, "rb").read(),  # charged mol2 as provenance
+            "",  # pair style falls back to _default_pair_style -> lj/cut/coul/long for *-bcc
+            coeff_file=coeff_file,
+            bonded_types=None,  # frcmod->bonded labels conversion is a documented follow-up
+        )
+
+
 def _backend_trappe(structure, atoms, inference) -> ForceFieldResult:
     """TraPPE united-atom typing: label = element + bond count, q = 0 (no extra deps).
 
@@ -1189,6 +1326,19 @@ def _make_openff_backend(ff_name: str) -> ForceFieldBackend:
 def _make_foyer_backend(ff_spec: str) -> ForceFieldBackend:
     def backend(structure, atoms, inference):
         return _backend_foyer(structure, atoms, inference, ff_spec=ff_spec)
+
+    return backend
+
+
+def _make_gaff_bcc_backend(gaff_version: str, charge_method: str) -> ForceFieldBackend:
+    def backend(structure, atoms, inference):
+        return _backend_gaff_bcc(
+            structure,
+            atoms,
+            inference,
+            gaff_version=gaff_version,
+            charge_method=charge_method,
+        )
 
     return backend
 
@@ -1252,6 +1402,9 @@ register_force_field("smirnoff99frosst", _make_openff_backend("smirnoff99Frosst"
 # GAFF/GAFF2 XML ships in the openmmforcefields package (not core openmm); charges come
 # from antechamber (AmberTools) — the bare XML types atoms with q=0 unless combined with it
 register_force_field("gaff", _make_foyer_backend("ommff:gaff-2.4.xml"))
+register_force_field("gaff-bcc", _make_gaff_bcc_backend("gaff-2.4.xml", "bcc"))
+register_force_field("gaff2-bcc", _make_gaff_bcc_backend("gaff-2.4.xml", "bcc"))
+register_force_field("gaff2-resp", _make_gaff_bcc_backend("gaff-2.4.xml", "resp"))
 register_force_field("gaff2", _make_foyer_backend("ommff:gaff-2.4.xml"))
 register_force_field("gaff-2.2", _make_foyer_backend("ommff:gaff-2.2.xml"))
 register_force_field("trappe", _backend_trappe)
