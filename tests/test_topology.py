@@ -378,3 +378,104 @@ def test_many_identical_long_chains_group_fast(aiida_profile):
             inference.components[m],
             grouping.mappings[m],
         )
+
+
+# ---------------------------------------------------------------------------
+# bonded-topology derivation: angles/dihedrals/impropers from the bonds graph
+# ---------------------------------------------------------------------------
+
+
+def test_derive_angles_water():
+    structure = make_structure(water_atoms([1.0, 1.0, 1.0]), bonds=water_bonds(0))
+    inference = topology.infer_molecules(structure)
+    angles = topology.derive_angles(inference.bonds, 3)
+    # one angle: H-O-H with the central O (atom 0) in the middle, ends ascending
+    assert angles.tolist() == [[1, 0, 2]]
+
+
+def test_derive_angles_chain_and_branched():
+    # linear C4 chain: 3 atoms in the middle -> one angle each
+    bonds = np.array(chain_bonds(4, 0))
+    angles = topology.derive_angles(bonds, 4)
+    assert angles.tolist() == [[0, 1, 2], [1, 2, 3]]
+    # central atom of a star (atom 0 bonded to 1,2,3): C(3,2) = 3 angles
+    star = np.array([[0, 1], [0, 2], [0, 3]])
+    angles = topology.derive_angles(star, 4)
+    assert angles.tolist() == [[1, 0, 2], [1, 0, 3], [2, 0, 3]]
+
+
+def test_derive_dihedrals_linear_chain():
+    bonds = np.array(chain_bonds(4, 0))  # 0-1-2-3
+    dihedrals = topology.derive_dihedrals(bonds, 4)
+    assert dihedrals.tolist() == [[0, 1, 2, 3]]
+    # reversing the path gives the same canonical entry
+    assert topology.canonical_key("dihedrals", (3, 2, 1, 0)) == (
+        topology.canonical_key("dihedrals", (0, 1, 2, 3))
+    )
+
+
+def test_derive_dihedrals_branched_no_duplicates():
+    # atom 0 bonded to 1,2,3 and 1-4: dihedrals around central bond 0-1 are
+    # (2,0,1,4) and (3,0,1,4), canonically ordered
+    bonds = np.array([[0, 1], [0, 2], [0, 3], [1, 4]])
+    dihedrals = topology.derive_dihedrals(bonds, 5)
+    assert dihedrals.tolist() == [[2, 0, 1, 4], [3, 0, 1, 4]]
+    assert len({tuple(d) for d in dihedrals.tolist()}) == len(dihedrals)
+
+
+def test_derive_impropers_center_first():
+    # atom 0 with three neighbors -> one improper (0, 1, 2, 3), center first
+    bonds = np.array([[0, 1], [0, 2], [0, 3]])
+    impropers = topology.derive_impropers(bonds, 4)
+    assert impropers.tolist() == [[0, 1, 2, 3]]
+    # atom with only two neighbors -> no improper
+    assert topology.derive_impropers(np.array([[0, 1], [0, 2]]), 3).shape == (0, 4)
+    # degree-4 atom -> C(4,3) = 4 impropers
+    star4 = np.array([[0, 1], [0, 2], [0, 3], [0, 4]])
+    impropers = topology.derive_impropers(star4, 5)
+    assert impropers.tolist() == [
+        [0, 1, 2, 3],
+        [0, 1, 2, 4],
+        [0, 1, 3, 4],
+        [0, 2, 3, 4],
+    ]
+
+
+def test_derive_topology_ethanol_counts_and_canonical_order():
+    bonds = np.array(ethanol_bonds(0))
+    derived = topology.derive_topology(bonds, 9)
+    # ethanol: 13 angles (6+6+1), 12 dihedrals (9+3), 8 impropers (4+4)
+    assert derived.angles.shape == (13, 3)
+    assert derived.dihedrals.shape == (12, 4)
+    assert derived.impropers.shape == (8, 4)
+    # canonical ordering invariants
+    for a, c, b in derived.angles.tolist():
+        neighbors = set(bonds[bonds[:, 0] == c, 1]) | set(bonds[bonds[:, 1] == c, 0])
+        assert a < b and {a, b} <= neighbors
+    for a, _b, _c, d in derived.dihedrals.tolist():
+        assert a < d
+    for entry in derived.impropers.tolist():
+        assert entry[1:] == sorted(entry[1:])
+
+
+def test_derive_accepts_one_based_bonds():
+    # unambiguous 1-based input (contains n_atoms, no 0) is shifted down
+    bonds_1based = np.array([[1, 2], [2, 3], [3, 4]])  # 4 atoms
+    angles = topology.derive_angles(bonds_1based, 4)
+    assert angles.tolist() == [[0, 1, 2], [1, 2, 3]]
+
+
+def test_derive_empty_bonds_give_empty_topology():
+    derived = topology.derive_topology(np.empty((0, 2), dtype=np.int64), 5)
+    assert derived.angles.shape == (0, 3)
+    assert derived.dihedrals.shape == (0, 4)
+    assert derived.impropers.shape == (0, 4)
+
+
+def test_canonical_key_kinds():
+    assert topology.canonical_key("bonds", (3, 1)) == (1, 3)
+    assert topology.canonical_key("angles", (5, 2, 4)) == (4, 2, 5)
+    assert topology.canonical_key("dihedrals", (4, 2, 1, 0)) == (0, 1, 2, 4)
+    assert topology.canonical_key("impropers", (0, 3, 1, 2)) == (0, 1, 2, 3)
+    with pytest.raises(ValueError, match="unknown topology kind"):
+        topology.canonical_key("bogus", (0, 1))

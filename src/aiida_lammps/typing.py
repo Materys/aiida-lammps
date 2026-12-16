@@ -30,6 +30,31 @@ writer orders atom types by first appearance of the kind's
 ``potential_symbol``). The label behind each id is recorded on the potential
 node under the ``type_labels`` attribute for ``pair_coeff`` generation.
 
+**Bonded topology and coefficient file.** The calcfunction also derives
+``angles``/``dihedrals``/``impropers`` arrays from the ``bonds`` graph (graph
+paths of length 2/3/4, canonical ordering; see :mod:`aiida_lammps.topology`)
+and assigns ``bond_types``/``angle_types``/``dihedral_types``/
+``improper_types`` from the force-field handlers when the backend provides them
+(``ForceFieldResult.bonded_types``). Type ids are **1-based**, assigned in
+order of first appearance over the derived entries, matching the type columns of
+the Bonds/Angles/Dihedrals/Impropers sections of ``structure.dat`` and the type
+columns of the coeff sections the backend emits. When the backend cannot
+provide bonded types, the type arrays default to 1 (a user-supplied
+``bond_types`` array is kept as-is). Backends that can export their force field
+to LAMMPS additionally emit a **coeff file** -- a LAMMPS data-file fragment
+with ``Pair Coeffs``/``Bond Coeffs``/``Angle Coeffs``/``Dihedral Coeffs``/
+``Improper Coeffs`` sections extracted from the engine's own LAMMPS export
+(openff-interchange ``Interchange.to_lammps`` for SMIRNOFF, the parmed LAMMPS
+data writer for OPLS-AA/Foyer) via the standalone :func:`extract_coeff_sections`
+parser. The coeff file becomes the content of the emitted potential node (the
+``pair_coeff``/``bond_coeff`` target), while the serialized force-field object
+(e.g. the OpenFF XML) is kept on the node as the ``force_field_source``
+attribute (provenance only). Coeff extraction is lazy and best-effort: when the
+extra engine needed for the export is not installed the backend still returns
+typing/charges and leaves the coeff file empty; a :class:`TypingError` is
+raised only when typing itself is impossible (missing engine), never because
+coeff extraction failed.
+
 Force-field backends live in the injectable :data:`FORCE_FIELD_BACKENDS`
 registry (name -> callable). Bundled backends: ``'opls-aa'`` (Foyer, lazy import),
 ``'smirnoff'`` (OpenFF toolkit, lazy import), ``'trappe'`` (united-atom
@@ -80,6 +105,24 @@ CHARGES_ARRAY = "charges"
 KIND_LAMMPS_TYPE_KEY = "lammps_type"
 #: Attribute on the emitted potential node mapping type id -> FF type label.
 KEY_TYPE_LABELS = "type_labels"
+#: Attribute on the emitted potential node holding the serialized force-field
+#: object (e.g. the OpenFF XML) as provenance, when the node content is the
+#: extracted LAMMPS coeff file instead.
+KEY_FF_SOURCE = "force_field_source"
+#: Attribute on the emitted potential node mapping bonded kind -> type id ->
+#: force-field label (e.g. ``{"bonds": {"1": "[*:1]-[*:2]"}}``).
+KEY_BONDED_TYPE_LABELS = "bonded_type_labels"
+
+#: Canonical LAMMPS data-file coeff sections, in the order they appear in a
+#: data file written by LAMMPS / the FF engines.
+COEFF_SECTIONS = (
+    "Pair Coeffs",
+    "PairIJ Coeffs",
+    "Bond Coeffs",
+    "Angle Coeffs",
+    "Dihedral Coeffs",
+    "Improper Coeffs",
+)
 
 #: Default force field of the ``lammps.typing`` calcfunction.
 DEFAULT_FORCE_FIELD = "opls-aa"
@@ -107,14 +150,28 @@ class ForceFieldResult:
     :param atom_types: ``(n,)`` array of force-field type labels (any hashable
         scalar); ``None`` marks an atom the force field cannot type.
     :param charges: ``(n,)`` float array of partial charges.
-    :param potential_file: bytes of the force-field file to emit.
+    :param potential_file: bytes of the serialized force-field object (e.g. the
+        OpenFF XML) -- kept as provenance on the potential node, *not* used as
+        the coeff target when ``coeff_file`` is given.
     :param pair_style: LAMMPS pair style matching the force field.
+    :param coeff_file: bytes of a LAMMPS-consumable coeff file (a data-file
+        fragment with ``Pair Coeffs``/``Bond Coeffs``/``Angle Coeffs``/
+        ``Dihedral Coeffs``/``Improper Coeffs`` sections, extracted from the
+        engine's own LAMMPS export; see :func:`extract_coeff_sections`). When
+        non-empty it becomes the content of the emitted potential node.
+    :param bonded_types: optional mapping of bonded kind (``'bonds'`` /
+        ``'angles'`` / ``'dihedrals'`` / ``'impropers'``) to a sequence of
+        per-entry force-field labels for the *representative* molecule, in
+        the order of :func:`representative_bonded_entries`. Entries the
+        backend cannot type may be ``None`` (they default to type 1).
     """
 
     atom_types: np.ndarray
     charges: np.ndarray
     potential_file: bytes = b""
     pair_style: str = ""
+    coeff_file: bytes = b""
+    bonded_types: Any = None
 
 
 #: A force-field backend: ``backend(structure, atoms, inference)`` called once
@@ -152,6 +209,88 @@ def get_force_field_backend(name: str) -> ForceFieldBackend:
 
 
 # ---------------------------------------------------------------------------
+# LAMMPS data-file coeff-section extraction (pure Python, standalone)
+# ---------------------------------------------------------------------------
+
+
+def _section_header(line: str) -> str | None:
+    """Section name if ``line`` is a LAMMPS data-file section header, else None.
+
+    Data-file section headers start with an uppercase letter and either end
+    with ``Coeffs`` (coeff sections, optionally followed by a style comment,
+    e.g. ``Pair Coeffs # lj/cut/coul/long``) or contain no digits at all
+    (``Atoms # full``, ``Masses``, ``Bonds``, ...). Count lines, box bounds and
+    entries all start with a digit (or a type label followed by numbers), so
+    they are never mistaken for headers.
+    """
+    stripped = line.split("#", 1)[0].strip()
+    if not stripped or not stripped[0].isalpha() or not stripped[0].isupper():
+        return None
+    tokens = stripped.split()
+    if "Coeffs" in tokens:
+        idx = tokens.index("Coeffs")
+        return " ".join(tokens[: idx + 1])
+    if not any(ch.isdigit() for ch in stripped):
+        return tokens[0]
+    return None
+
+
+def extract_coeff_sections(text: str) -> dict[str, list[str]]:
+    """Extract the ``* Coeffs`` sections of a LAMMPS data file.
+
+    Pure-Python, standalone parser (no LAMMPS, no aiida): sections are
+    whitespace-delimited blocks introduced by a header line such as
+    ``Pair Coeffs`` or ``Bond Coeffs # harmonic``; entries are the
+    comment-stripped, non-blank lines of the block. Returns a mapping of
+    canonical section name (``'Pair Coeffs'``, ``'Bond Coeffs'``, ...) to the
+    list of its entry lines (e.g. ``['1 0.1 1.0', '2 0.2 1.1']``), in file
+    order. Sections without entries are dropped; non-coeff sections (Atoms,
+    Masses, Bonds, ...) are ignored.
+    """
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for raw in text.splitlines():
+        header = _section_header(raw)
+        if header is not None:
+            current = header if header.endswith("Coeffs") else None
+            if current is not None:
+                sections.setdefault(current, [])
+            continue
+        stripped = raw.split("#", 1)[0].strip()
+        if current is None or not stripped:
+            continue
+        sections[current].append(stripped)
+    return {name: entries for name, entries in sections.items() if entries}
+
+
+def render_coeff_file(
+    sections: Mapping[str, Any],
+    comment: str = "LAMMPS coefficient sections extracted from the force-field "
+    "engine's LAMMPS export by aiida_lammps.typing",
+) -> bytes:
+    """Render extracted coeff sections as a LAMMPS-consumable coeff file.
+
+    The output is a LAMMPS data-file fragment carrying only the given
+    ``* Coeffs`` sections (in canonical data-file order), so it can be consumed
+    where LAMMPS reads coeff sections (data file / ``bond_coeff * * <file>``
+    style consumers). Returns bytes.
+    """
+    lines = [f"# {comment}"]
+    ordered = [name for name in COEFF_SECTIONS if name in sections]
+    ordered += [name for name in sections if name not in COEFF_SECTIONS]
+    for name in ordered:
+        entries = [str(e) for e in sections[name] if str(e).strip()]
+        if not entries:
+            continue
+        lines.append("")
+        lines.append(name)
+        lines.append("")
+        lines.extend(entries)
+    lines.append("")
+    return "\n".join(lines).encode()
+
+
+# ---------------------------------------------------------------------------
 # small helpers
 # ---------------------------------------------------------------------------
 
@@ -186,6 +325,8 @@ def _normalize_result(raw: Any, n_atoms: int, ff_name: str) -> ForceFieldResult:
             charges=raw.get("charges"),
             potential_file=raw.get("potential_file") or b"",
             pair_style=raw.get("pair_style") or "",
+            coeff_file=raw.get("coeff_file") or b"",
+            bonded_types=raw.get("bonded_types"),
         )
     else:
         raise TypingError(
@@ -211,9 +352,64 @@ def _normalize_result(raw: Any, n_atoms: int, ff_name: str) -> ForceFieldResult:
     potential_file = result.potential_file or b""
     if isinstance(potential_file, str):
         potential_file = potential_file.encode()
+    coeff_file = result.coeff_file or b""
+    if isinstance(coeff_file, str):
+        coeff_file = coeff_file.encode()
+    bonded_types = result.bonded_types
+    if bonded_types is not None:
+        if not isinstance(bonded_types, Mapping):
+            raise TypingError(
+                f"force field {ff_name!r} backend returned 'bonded_types' of type "
+                f"{type(bonded_types).__name__}; expected a mapping of kind -> per-entry labels"
+            )
+        unknown = set(bonded_types) - set(topology.TOPOLOGY_KINDS)
+        if unknown:
+            raise TypingError(
+                f"force field {ff_name!r} backend returned 'bonded_types' with unknown "
+                f"kinds {sorted(unknown)}; expected a subset of {list(topology.TOPOLOGY_KINDS)}"
+            )
     return ForceFieldResult(
-        labels, charges, bytes(potential_file), result.pair_style or ""
+        labels,
+        charges,
+        bytes(potential_file),
+        result.pair_style or "",
+        bytes(coeff_file),
+        bonded_types,
     )
+
+
+# ---------------------------------------------------------------------------
+# bonded-topology entries of a representative molecule
+# ---------------------------------------------------------------------------
+
+
+def _kind_entries(
+    inference: topology.MoleculeInference, derived, kind: str
+) -> np.ndarray:
+    """Global connectivity entries of one kind (bonds from the inference,
+    angles/dihedrals/impropers from the derived topology)."""
+    if kind == "bonds":
+        return inference.bonds
+    return getattr(derived, kind)
+
+
+def representative_bonded_entries(
+    inference, derived, kind: str, atoms
+) -> list[tuple[int, tuple]]:
+    """The derived entries of ``kind`` that lie inside the representative molecule.
+
+    Returns a list of ``(global_entry_index, entry)`` in global entry order --
+    the order a backend must use for the per-entry labels of
+    ``ForceFieldResult.bonded_types[kind]`` so the calcfunction can back-map
+    them onto every molecule of the category.
+    """
+    member = {int(a) for a in atoms}
+    entries = _kind_entries(inference, derived, kind)
+    return [
+        (idx, tuple(int(x) for x in entry))
+        for idx, entry in enumerate(entries)
+        if all(int(x) in member for x in entry)
+    ]
 
 
 def _copy_structure(structure: orm.StructureData) -> orm.StructureData:
@@ -276,13 +472,26 @@ def _make_potential(
     pair_style: str,
     structure: orm.StructureData,
     label_to_id: dict,
+    coeff_file: bytes = b"",
+    bonded_type_labels: dict | None = None,
 ) -> LammpsPotentialData:
-    """Wrap the force-field file in a ``LammpsPotentialData`` carrier node."""
-    if not potential_file:
-        potential_file = (
+    """Wrap the force-field output in a ``LammpsPotentialData`` carrier node.
+
+    When the backend extracted a LAMMPS coeff file, the node content is that
+    coeff file (the ``pair_coeff``/``bond_coeff`` target) and the serialized
+    force-field object is stored under the ``force_field_source`` attribute as
+    provenance. Otherwise the node content is the serialized force-field file
+    itself, as before.
+    """
+    if coeff_file:
+        content = bytes(coeff_file)
+        filename = f"{ff_name}.coeffs.dat"
+    else:
+        content = potential_file or (
             f"# force field {ff_name!r} (backend emitted no file)\n".encode()
         )
-    node = LammpsPotentialData(io.BytesIO(potential_file), filename=f"{ff_name}.ff")
+        filename = f"{ff_name}.ff"
+    node = LammpsPotentialData(io.BytesIO(content), filename=filename)
     node.base.attributes.set(
         KEY_PAIR_STYLE, pair_style or DEFAULT_PAIR_STYLES.get(ff_name, "")
     )
@@ -298,6 +507,13 @@ def _make_potential(
         KEY_TYPE_LABELS,
         {str(type_id): str(label) for label, type_id in label_to_id.items()},
     )
+    if coeff_file and potential_file:
+        # provenance only: the serialized FF object is NOT the coeff target
+        node.base.attributes.set(
+            KEY_FF_SOURCE, bytes(potential_file).decode("utf-8", errors="replace")
+        )
+    if bonded_type_labels:
+        node.base.attributes.set(KEY_BONDED_TYPE_LABELS, bonded_type_labels)
     return node
 
 
@@ -326,10 +542,29 @@ def _typing_impl(structure: orm.StructureData, ff_name: str) -> dict:
     n_atoms = len(structure.sites)
     n_molecules = len(inference.components)
 
+    # bonded topology derived from the bonds graph (paths of length 2/3/4)
+    derived = topology.derive_topology(inference.bonds, n_atoms)
+    kind_entries = {
+        kind: _kind_entries(inference, derived, kind)
+        for kind in topology.TOPOLOGY_KINDS
+    }
+    entry_index = {
+        kind: {
+            topology.canonical_key(kind, entry): idx
+            for idx, entry in enumerate(entries)
+        }
+        for kind, entries in kind_entries.items()
+    }
+
     atom_labels: list = [None] * n_atoms
     charges = np.zeros(n_atoms, dtype=np.float64)
     potential_file = b""
     pair_style = ""
+    coeff_file = b""
+    # per-kind global per-entry FF labels (None = not provided by the backend)
+    bonded_labels: dict[str, list] = {
+        kind: [None] * len(kind_entries[kind]) for kind in topology.TOPOLOGY_KINDS
+    }
 
     # one force-field call per similarity category, on the representative
     for category in range(len(grouping.representatives)):
@@ -342,6 +577,9 @@ def _typing_impl(structure: orm.StructureData, ff_name: str) -> dict:
             potential_file = result.potential_file
         if not pair_style and result.pair_style:
             pair_style = result.pair_style
+        if not coeff_file and result.coeff_file:
+            coeff_file = result.coeff_file
+        local_of = {int(a): r for r, a in enumerate(atoms)}
         # back-map the representative's per-atom results to every category member
         for molecule in range(n_molecules):
             if int(grouping.category_ids[molecule]) != category:
@@ -351,6 +589,31 @@ def _typing_impl(structure: orm.StructureData, ff_name: str) -> dict:
                 atom = int(mapping[r])
                 atom_labels[atom] = _norm_label(result.atom_types[r])
                 charges[atom] = float(result.charges[r])
+            # back-map the representative's per-entry bonded-type labels
+            if result.bonded_types:
+                for kind in topology.TOPOLOGY_KINDS:
+                    seq = result.bonded_types.get(kind)
+                    if seq is None:
+                        continue
+                    rep_entries = representative_bonded_entries(
+                        inference, derived, kind, atoms
+                    )
+                    if len(seq) != len(rep_entries):
+                        raise TypingError(
+                            f"force field {ff_name!r} backend returned {len(seq)} {kind} "
+                            f"type label(s) for a representative molecule with "
+                            f"{len(rep_entries)} {kind} entries"
+                        )
+                    for (_global_idx, entry), label in zip(rep_entries, seq):
+                        mapped = [int(mapping[local_of[int(g)]]) for g in entry]
+                        key = topology.canonical_key(kind, mapped)
+                        j = entry_index[kind].get(key)
+                        if j is None:
+                            raise TypingError(
+                                f"force field {ff_name!r} backend returned a {kind} type "
+                                f"for atoms {mapped}, which is not a derived {kind} entry"
+                            )
+                        bonded_labels[kind][j] = _norm_label(label)
 
     untyped = [i for i, label in enumerate(atom_labels) if label is None]
     if untyped:
@@ -371,14 +634,57 @@ def _typing_impl(structure: orm.StructureData, ff_name: str) -> dict:
             label_to_id[label] = len(label_to_id) + 1
         typing[i] = label_to_id[label]
 
+    # per-kind bonded type ids: 1-based, in order of first appearance over the
+    # derived entries, so they match the type columns of the Bonds/Angles/...
+    # sections of structure.dat and of the backend-emitted coeff sections.
+    # Kinds the backend could not type fall back to a user-supplied type array
+    # when present, else to all-1 (the documented default).
+    bonded_type_arrays: dict[str, np.ndarray] = {}
+    bonded_type_labels: dict[str, dict] = {}
+    for kind in topology.TOPOLOGY_KINDS:
+        entries = kind_entries[kind]
+        labels = bonded_labels[kind]
+        type_array = topology.TOPOLOGY_TYPE_ARRAYS[kind]
+        if any(label is not None for label in labels):
+            kind_label_to_id: dict = {}
+            ids = np.ones(len(entries), dtype=np.int64)
+            for i, label in enumerate(labels):
+                if label is None:
+                    continue  # untyped entry -> default type 1
+                if label not in kind_label_to_id:
+                    kind_label_to_id[label] = len(kind_label_to_id) + 1
+                ids[i] = kind_label_to_id[label]
+            bonded_type_arrays[kind] = ids
+            bonded_type_labels[kind] = {
+                str(type_id): str(label) for label, type_id in kind_label_to_id.items()
+            }
+        elif type_array in structure.get_arraynames():
+            bonded_type_arrays[kind] = np.asarray(
+                structure.get_array(type_array), dtype=np.int64
+            ).reshape(-1)
+        else:
+            bonded_type_arrays[kind] = np.ones(len(entries), dtype=np.int64)
+
     typed = _build_typed_structure(structure, typing, atom_labels)
     typed.set_array(TYPING_ARRAY, typing)
     typed.set_array(CHARGES_ARRAY, charges)
     typed.set_array(
         topology.MOLECULE_IDS_ARRAY, np.asarray(inference.molecule_ids, dtype=np.int64)
     )
+    for kind in topology.TOPOLOGY_KINDS:
+        typed.set_array(
+            topology.TOPOLOGY_ARRAYS[kind],
+            np.asarray(kind_entries[kind], dtype=np.int64),
+        )
+        typed.set_array(topology.TOPOLOGY_TYPE_ARRAYS[kind], bonded_type_arrays[kind])
     potential = _make_potential(
-        ff_name, potential_file, pair_style, structure, label_to_id
+        ff_name,
+        potential_file,
+        pair_style,
+        structure,
+        label_to_id,
+        coeff_file=coeff_file,
+        bonded_type_labels=bonded_type_labels or None,
     )
     return {"structure": typed, "potential": potential}
 
@@ -398,6 +704,13 @@ def lammps_typing(
     :returns: ``{'structure': typed StructureData, 'potential':
         LammpsPotentialData with the force-field file}``; only ``'structure'``
         (a copy with the typing unchanged) when the input was already typed.
+        The typed structure additionally carries the derived
+        ``angles``/``dihedrals``/``impropers`` arrays and the
+        ``bond_types``/``angle_types``/``dihedral_types``/``improper_types``
+        arrays (1-based ids, from the FF handlers when the backend provides
+        them, else 1). When the backend extracted a LAMMPS coeff file, the
+        potential node content is that coeff file and the serialized FF is
+        kept under the ``force_field_source`` attribute.
     :raises TypingError: on unknown force field, missing ``bonds`` array, or
         atoms the force field cannot type (the error names the atoms and
         suggests the alternative force field).
@@ -408,28 +721,6 @@ def lammps_typing(
 # ---------------------------------------------------------------------------
 # bundled backends (optional dependencies are lazy-imported inside the functions)
 # ---------------------------------------------------------------------------
-
-
-def _representative_ase(structure, atoms, inference):
-    """ASE ``Atoms`` of a representative molecule (minimum-image unwrapped)."""
-    from ase import Atoms
-
-    atoms = [int(a) for a in atoms]
-    local = {a: k for k, a in enumerate(atoms)}
-    symbols = [_element(structure, a) for a in atoms]
-    positions = np.asarray(inference.unwrapped_positions)[atoms]
-    molecule = Atoms(symbols=symbols, positions=positions)
-    # non-periodic generous box: connectivity comes from the user-supplied bonds
-    molecule.set_pbc(False)
-    molecule.set_cell(np.eye(3) * 1000.0)
-    bonds = [
-        [local[int(i)], local[int(j)]]
-        for i, j in inference.bonds
-        if int(i) in local and int(j) in local
-    ]
-    if bonds:
-        molecule.new_array("bonds", np.asarray(bonds, dtype=np.int64))
-    return molecule
 
 
 def _serialize_force_field(obj, hints=("to_xml", "to_string")) -> bytes:
@@ -456,8 +747,135 @@ def _try_serialize(fn) -> bytes | None:
     return None
 
 
+def _representative_parmed(structure, atoms, inference):
+    """parmed ``Structure`` of a representative molecule with full topology.
+
+    Built from the ``bonds`` array plus the angles/dihedrals/impropers derived
+    from it (parmed does not perceive them from bonds alone), so the force
+    field can type every bonded term. Lazy import of parmed (a Foyer
+    dependency).
+    """
+    import parmed as pmd
+    from parmed.periodic_table import AtomicNum, Mass
+
+    atoms = [int(a) for a in atoms]
+    local = {a: k for k, a in enumerate(atoms)}
+    member = set(atoms)
+    positions = np.asarray(inference.unwrapped_positions)[atoms]
+    struct = pmd.Structure()
+    for a, pos in zip(atoms, positions):
+        symbol = _element(structure, a)
+        try:
+            atomic_number = int(AtomicNum[symbol])
+        except KeyError:
+            atomic_number = 0
+        try:
+            mass = float(Mass[symbol])
+        except KeyError:
+            mass = 0.0
+        atom = pmd.Atom(name=symbol, atomic_number=atomic_number, mass=mass)
+        atom.xx, atom.xy, atom.xz = (float(v) for v in pos)
+        struct.add_atom(atom, resname="MOL", resnum=1)
+    for i, j in inference.bonds:
+        i, j = int(i), int(j)
+        if i in member and j in member:
+            struct.bonds.append(
+                pmd.Bond(struct.atoms[local[i]], struct.atoms[local[j]])
+            )
+    n_atoms = len(structure.sites)
+    derived = topology.derive_topology(inference.bonds, n_atoms)
+    for entry in derived.angles:
+        if all(int(x) in member for x in entry):
+            struct.angles.append(
+                pmd.Angle(*[struct.atoms[local[int(x)]] for x in entry])
+            )
+    for entry in derived.dihedrals:
+        if all(int(x) in member for x in entry):
+            struct.dihedrals.append(
+                pmd.Dihedral(*[struct.atoms[local[int(x)]] for x in entry])
+            )
+    for entry in derived.impropers:
+        if all(int(x) in member for x in entry):
+            struct.impropers.append(
+                pmd.Improper(*[struct.atoms[local[int(x)]] for x in entry])
+            )
+    struct.coordinates = np.asarray(positions, dtype=np.float64)
+    return struct, derived
+
+
+def _parmed_term_label(term) -> str | None:
+    """Force-field label of a typed parmed term (``.type``), or None if untyped."""
+    ptype = getattr(term, "type", None)
+    if ptype is None:
+        return None
+    for attr in ("smirks", "name", "id"):
+        value = getattr(ptype, attr, None)
+        if value:
+            return str(value)
+    return str(ptype)
+
+
+def _parmed_bonded_types(typed, inference, derived, atoms) -> dict[str, list]:
+    """Per-entry FF labels of a typed parmed structure, in derived order."""
+    atoms = [int(a) for a in atoms]
+    term_lists = {
+        "bonds": list(typed.bonds),
+        "angles": list(typed.angles),
+        "dihedrals": [d for d in typed.dihedrals if not getattr(d, "improper", False)],
+        "impropers": list(typed.impropers),
+    }
+    bonded: dict[str, list] = {}
+    for kind, terms in term_lists.items():
+        label_by_key: dict = {}
+        for term in terms:
+            indices = [int(a.idx) for a in term.atoms]
+            key = topology.canonical_key(kind, [atoms[i] for i in indices])
+            label_by_key[key] = _parmed_term_label(term)
+        rep_entries = representative_bonded_entries(inference, derived, kind, atoms)
+        bonded[kind] = [
+            label_by_key.get(topology.canonical_key(kind, entry))
+            for _global_idx, entry in rep_entries
+        ]
+    return bonded
+
+
+def _lammps_data_text_from_parmed(struct) -> str:
+    """Export a parmed Structure to LAMMPS data-file text (best effort)."""
+    from parmed.lammps import LammpsDataFile
+
+    buf = io.StringIO()
+    try:
+        LammpsDataFile.write(struct, buf)
+        return buf.getvalue()
+    except Exception:  # noqa: BLE001, S110 - try the next API shape
+        pass
+    try:
+        LammpsDataFile.from_structure(struct).write(buf)
+        return buf.getvalue()
+    except Exception:  # noqa: BLE001, S110 - fall back to Structure.save
+        pass
+    import os
+    import tempfile
+
+    fd, path = tempfile.mkstemp(suffix=".data")
+    os.close(fd)
+    try:
+        struct.save(path, format="lammps")
+        with open(path, encoding="utf8") as handle:
+            return handle.read()
+    finally:
+        os.unlink(path)
+
+
 def _backend_foyer_oplsaa(structure, atoms, inference) -> ForceFieldResult:
-    """OPLS-AA via Foyer (lazy import; part of the ``[typing]`` extra)."""
+    """OPLS-AA via Foyer (lazy import; part of the ``[typing]`` extra).
+
+    The representative molecule is built as a parmed Structure carrying the
+    bonds plus the derived angles/dihedrals/impropers, so Foyer types every
+    bonded term. The typed structure is exported to a LAMMPS data file and the
+    ``* Coeffs`` sections are extracted into the coeff file (best effort, lazy);
+    the serialized force field remains the provenance attribute.
+    """
     try:
         import foyer
     except ImportError as exc:
@@ -466,10 +884,10 @@ def _backend_foyer_oplsaa(structure, atoms, inference) -> ForceFieldResult:
             "extra (`pip install 'aiida-lammps[typing]'`) into the Python environment of the "
             "profile running this calcfunction (the daemon profile for daemon workers)"
         ) from exc
-    ase_molecule = _representative_ase(structure, atoms, inference)
+    parmed_molecule, derived = _representative_parmed(structure, atoms, inference)
     force_field = foyer.Forcefield(name="oplsaa")
     try:
-        typed = force_field.apply(ase_molecule)
+        typed = force_field.apply(parmed_molecule)
     except Exception as exc:
         raise TypingError(
             f"force field 'opls-aa' (foyer) could not type the representative molecule "
@@ -483,11 +901,23 @@ def _backend_foyer_oplsaa(structure, atoms, inference) -> ForceFieldResult:
         [float(getattr(atom, "charge", 0.0) or 0.0) for atom in typed.atoms],
         dtype=np.float64,
     )
+    # coeff file: extract the * Coeffs sections of the engine's LAMMPS export
+    # (lazy and best effort: a missing export engine never fails typing)
+    coeff_file = b""
+    try:
+        sections = extract_coeff_sections(_lammps_data_text_from_parmed(typed))
+        if sections:
+            coeff_file = render_coeff_file(sections)
+    except Exception:  # noqa: BLE001 - coeff extraction is optional
+        coeff_file = b""
+    bonded_types = _parmed_bonded_types(typed, inference, derived, atoms)
     return ForceFieldResult(
         np.asarray(labels, dtype=object),
         charges,
         _serialize_force_field(force_field),
         "lj/cut/coul/long",
+        coeff_file=coeff_file,
+        bonded_types=bonded_types,
     )
 
 
@@ -545,16 +975,80 @@ def _backend_openff_smirnoff(structure, atoms, inference) -> ForceFieldResult:
             for i in range(force.getNumParticles()):
                 charge, _sigma, _epsilon = force.getParticleParameters(i)
                 charges[i] = charge / charge.unit  # elementary charges
+
+    # per-entry bonded types from the Bond/Angle/Dihedral/Improper handlers,
+    # aligned with the derived entries of the representative molecule
+    atoms = [int(a) for a in atoms]
+    derived = topology.derive_topology(inference.bonds, len(structure.sites))
+    bonded_types: dict[str, list] = {}
+    for kind, handler_name in (
+        ("bonds", "Bond"),
+        ("angles", "Angle"),
+        ("dihedrals", "Dihedral"),
+        ("impropers", "Improper"),
+    ):
+        label_by_key: dict = {}
+        try:
+            handler = force_field.get_parameter_handler(handler_name)
+            matches = handler.find_matches(openff_topology)
+        except Exception:  # noqa: BLE001 - handler absent: kind stays untyped
+            matches = {}
+        for indices, parameter in matches.items():
+            key = topology.canonical_key(kind, [atoms[int(i)] for i in indices])
+            label_by_key[key] = str(parameter.smirks)
+        rep_entries = representative_bonded_entries(inference, derived, kind, atoms)
+        bonded_types[kind] = [
+            label_by_key.get(topology.canonical_key(kind, entry))
+            for _global_idx, entry in rep_entries
+        ]
+
+    # coeff file: extract the * Coeffs sections of the engine's own LAMMPS
+    # export (openff-interchange Interchange.to_lammps); lazy and best effort
+    coeff_file = b""
+    try:
+        import os
+        import tempfile
+
+        from openff.interchange import Interchange
+
+        try:
+            interchange = Interchange.from_smirnoff(
+                force_field=force_field, topology=openff_topology
+            )
+        except TypeError:
+            interchange = Interchange.from_smirnoff(force_field, openff_topology)
+        fd, path = tempfile.mkstemp(suffix=".data")
+        os.close(fd)
+        try:
+            interchange.to_lammps(path)
+            with open(path, encoding="utf8") as handle:
+                sections = extract_coeff_sections(handle.read())
+            if sections:
+                coeff_file = render_coeff_file(sections)
+        finally:
+            os.unlink(path)
+    except Exception:  # noqa: BLE001 - coeff extraction is optional
+        coeff_file = b""
     return ForceFieldResult(
         np.asarray(labels, dtype=object),
         charges,
         _serialize_force_field(force_field),
         "lj/cut/coul/long",
+        coeff_file=coeff_file,
+        bonded_types=bonded_types,
     )
 
 
 def _backend_trappe(structure, atoms, inference) -> ForceFieldResult:
-    """TraPPE united-atom typing: label = element + bond count, q = 0 (no extra deps)."""
+    """TraPPE united-atom typing: label = element + bond count, q = 0 (no extra deps).
+
+    .. note::
+        TraPPE ships no engine LAMMPS export here, so this backend emits no
+        coeff file (``coeff_file`` stays empty) and the potential node content
+        remains the generated comment header -- the shipped-parameter table
+        is a known gap, documented in the topics docs. The label scheme
+        (element + bond count, e.g. ``'C3'`` = CH3) is unchanged.
+    """
     atoms = [int(a) for a in atoms]
     member = set(atoms)
     degree = dict.fromkeys(atoms, 0)

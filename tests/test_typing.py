@@ -18,11 +18,14 @@ from aiida import orm
 import numpy as np
 import pytest
 
+from aiida_lammps import typing as typing_mod
 from aiida_lammps.data.potential import LammpsPotentialData
 from aiida_lammps.typing import (
     FORCE_FIELD_BACKENDS,
     TypingError,
+    extract_coeff_sections,
     lammps_typing,
+    render_coeff_file,
 )
 
 CELL10 = [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]]
@@ -130,11 +133,15 @@ class StubBackend:
         untyped=(),
         potential_file=b"# stub force field\n",
         pair_style="lj/cut/coul/long",
+        coeff_file=b"",
+        bonded_types=None,
     ):
         self.calls = []
         self.untyped = set(untyped)
         self.potential_file = potential_file
         self.pair_style = pair_style
+        self.coeff_file = coeff_file
+        self.bonded_types = bonded_types
 
     def __call__(self, structure, atoms, inference):
         atoms = [int(a) for a in atoms]
@@ -149,6 +156,8 @@ class StubBackend:
             "charges": charges,
             "potential_file": self.potential_file,
             "pair_style": self.pair_style,
+            "coeff_file": self.coeff_file,
+            "bonded_types": self.bonded_types,
         }
 
 
@@ -422,3 +431,268 @@ def test_foyer_oplsaa_ethanol_integration(aiida_profile):
     # OPLS-AA charges are conservative
     assert abs(float(charges.sum())) < 1e-6
     assert isinstance(result["potential"], LammpsPotentialData)
+
+
+# ---------------------------------------------------------------------------
+# coeff-section extraction (pure-Python LAMMPS data-file parser) and the
+# coeff file emitted on the potential node
+# ---------------------------------------------------------------------------
+
+SAMPLE_LAMMPS_DATA = """\
+# hand-written sample resembling an openff-interchange / parmed LAMMPS export
+
+9 atoms
+3 atom types
+8 bonds
+1 bond types
+13 angles
+2 angle types
+
+0.0 10.0000000000 xlo xhi
+0.0 10.0000000000 ylo yhi
+0.0 10.0000000000 zlo zhi
+
+Masses
+
+1 12.0110000000
+2 15.9990000000
+3 1.0079400000
+
+Pair Coeffs # lj/cut/coul/long
+
+1 0.086 3.17 # CT
+2 0.050 3.60 # OH
+3 0.030 0.88 # HC
+
+PairIJ Coeffs # lj/cut/coul/long
+
+1 1 0.086 3.17
+
+Bond Coeffs # harmonic
+
+1 340.0 1.09
+
+Angle Coeffs
+
+1 55.0 109.5
+2 40.0 107.8
+
+Dihedral Coeffs # opls
+
+Improper Coeffs
+
+Atoms # full
+
+1 1 1 -0.7 0.0 0.0 0.0
+
+Bonds
+
+1 1 1 2
+"""
+
+
+def test_extract_coeff_sections_hand_written_sample():
+    sections = extract_coeff_sections(SAMPLE_LAMMPS_DATA)
+    assert sections["Pair Coeffs"] == [
+        "1 0.086 3.17",
+        "2 0.050 3.60",
+        "3 0.030 0.88",
+    ]
+    assert sections["PairIJ Coeffs"] == ["1 1 0.086 3.17"]
+    assert sections["Bond Coeffs"] == ["1 340.0 1.09"]
+    assert sections["Angle Coeffs"] == ["1 55.0 109.5", "2 40.0 107.8"]
+    # empty coeff sections are dropped; non-coeff sections are ignored
+    assert "Dihedral Coeffs" not in sections
+    assert "Improper Coeffs" not in sections
+    assert "Atoms" not in sections and "Bonds" not in sections
+    assert "Masses" not in sections
+
+
+def test_extract_coeff_sections_ignores_counts_box_and_labels():
+    text = (
+        "5 atoms\n2 atom types\n\n"
+        "0.0 10.0 xlo xhi\n0.0 10.0 ylo yhi\n0.0 10.0 zlo zhi\n\n"
+        "Pair Coeffs\n\nCT 0.1 1.0\nHC 0.2 1.1\n"
+    )
+    # type-label entries (alphanumeric first token) are entries, not headers
+    assert extract_coeff_sections(text) == {"Pair Coeffs": ["CT 0.1 1.0", "HC 0.2 1.1"]}
+
+
+def test_render_coeff_file_round_trip():
+    sections = extract_coeff_sections(SAMPLE_LAMMPS_DATA)
+    coeff_bytes = render_coeff_file(sections)
+    text = coeff_bytes.decode()
+    assert "Pair Coeffs" in text and "Bond Coeffs" in text
+    # canonical data-file order: Pair, PairIJ, Bond, Angle
+    assert text.index("Pair Coeffs") < text.index("PairIJ Coeffs")
+    assert text.index("PairIJ Coeffs") < text.index("Bond Coeffs")
+    assert text.index("Bond Coeffs") < text.index("Angle Coeffs")
+    # round-trips through the extractor unchanged
+    assert extract_coeff_sections(text) == sections
+
+
+def _bonded_stub(structure, atoms, inference, coeff_file):
+    """A stub backend that also returns per-entry bonded labels + a coeff file.
+
+    Bond/angle/dihedral/improper labels are ``"<kind>-<entry local index>"`` so
+    the back-mapped global ids are easy to assert.
+    """
+    from aiida_lammps import topology as _topology
+
+    atoms = [int(a) for a in atoms]
+    derived = _topology.derive_topology(inference.bonds, len(structure.sites))
+    bonded = {}
+    for kind in _topology.TOPOLOGY_KINDS:
+        rep = typing_mod.representative_bonded_entries(inference, derived, kind, atoms)
+        bonded[kind] = [f"{kind}-{r}" for r, (_gi, _entry) in enumerate(rep)]
+    return StubBackend(
+        potential_file=b"<ForceField offxml>stub</ForceField>\n",
+        coeff_file=coeff_file,
+        bonded_types=bonded,
+    )
+
+
+def test_coeff_file_is_potential_content_and_xml_is_provenance(
+    aiida_profile, monkeypatch
+):
+    coeff = b"# coeff file\n\nPair Coeffs\n\n1 0.1 1.0\n\nBond Coeffs\n\n1 340.0 1.09\n"
+    atoms, bonds = chain_box(1, 4)
+    structure = make_structure(atoms, bonds=bonds)
+    backend = StubBackend(potential_file=b"<ff>x</ff>\n", coeff_file=coeff)
+    monkeypatch.setitem(FORCE_FIELD_BACKENDS, "opls-aa", backend)
+
+    result = lammps_typing(structure=structure)
+
+    potential = result["potential"]
+    # the coeff file is the node content (the pair_coeff/bond_coeff target) ...
+    assert potential.read_bytes() == coeff
+    assert potential.filename == "opls-aa.coeffs.dat"
+    # ... and the serialized FF is kept as a separate provenance attribute
+    assert potential.base.attributes.get("force_field_source") == "<ff>x</ff>\n"
+    assert potential.model_family == "forcefield"
+
+
+def test_no_coeff_file_keeps_ff_file_as_content(aiida_profile, stub_backend):
+    atoms, bonds = chain_box(1, 4)
+    structure = make_structure(atoms, bonds=bonds)
+
+    result = lammps_typing(structure=structure)
+
+    potential = result["potential"]
+    assert potential.read_bytes() == b"# stub force field\n"
+    assert potential.filename == "opls-aa.ff"
+    assert "force_field_source" not in potential.base.attributes.all
+
+
+def test_bonded_types_backmapped_and_one_based(aiida_profile, monkeypatch):
+    """Two identical ethanol molecules -> one backend call; the per-entry FF
+    labels are back-mapped through the isomorphism to both molecules and the
+    type ids are 1-based in order of first appearance over the entries."""
+    from aiida_lammps import topology as _topology
+
+    atoms = ethanol_atoms([1.0, 1.0, 1.0]) + ethanol_atoms([5.0, 5.0, 5.0])
+    bonds = ethanol_bonds(0) + ethanol_bonds(9)
+    structure = make_structure(atoms, bonds=bonds)
+    coeff = b"# c\n\nPair Coeffs\n\n1 0.1 1.0\n"
+
+    # rebuild the stub per call (it needs the representative atoms); wrap it
+    def factory(structure, atoms, inference):
+        return _bonded_stub(structure, atoms, inference, coeff)(
+            structure, atoms, inference
+        )
+
+    monkeypatch.setitem(FORCE_FIELD_BACKENDS, "opls-aa", factory)
+
+    result = lammps_typing(structure=structure)
+    typed = result["structure"]
+
+    # derived topology arrays are set on the output
+    derived = _topology.derive_topology(np.asarray(bonds, dtype=np.int64), 18)
+    assert typed.get_array("angles").tolist() == derived.angles.tolist()
+    assert typed.get_array("dihedrals").tolist() == derived.dihedrals.tolist()
+    assert typed.get_array("impropers").tolist() == derived.impropers.tolist()
+
+    # type arrays: 1-based ids, identical for both (isomorphic) molecules
+    for kind in _topology.TOPOLOGY_KINDS:
+        type_array = typed.get_array(_topology.TOPOLOGY_TYPE_ARRAYS[kind])
+        entries = (
+            derived.angles
+            if kind == "angles"
+            else (
+                derived.dihedrals
+                if kind == "dihedrals"
+                else (derived.impropers if kind == "impropers" else np.asarray(bonds))
+            )
+        )
+        n = len(entries) // 2  # two identical molecules
+        first, second = type_array[:n].tolist(), type_array[n:].tolist()
+        assert first == second  # broadcast through the isomorphism
+        assert min(first) == 1 and max(first) == len(set(first))
+        assert sorted(set(first)) == list(range(1, len(set(first)) + 1))
+    # labels recorded on the potential node, keyed by kind and 1-based id
+    btl = result["potential"].base.attributes.get("bonded_type_labels")
+    assert set(btl) == set(_topology.TOPOLOGY_KINDS)
+    assert btl["bonds"]["1"].startswith("bonds-")
+    assert result["potential"].read_bytes() == coeff
+
+
+def test_bonded_types_default_to_one_without_backend_labels(
+    aiida_profile, stub_backend
+):
+    """Backend provides no bonded_types -> all *_types arrays default to 1."""
+    atoms, bonds = chain_box(1, 4)
+    structure = make_structure(atoms, bonds=bonds)
+
+    result = lammps_typing(structure=structure)
+    typed = result["structure"]
+
+    from aiida_lammps import topology as _topology
+
+    derived = _topology.derive_topology(np.asarray(bonds, dtype=np.int64), 4)
+    assert typed.get_array("angles").tolist() == derived.angles.tolist()
+    for kind in _topology.TOPOLOGY_KINDS:
+        entries = {
+            "bonds": np.asarray(bonds),
+            "angles": derived.angles,
+            "dihedrals": derived.dihedrals,
+            "impropers": derived.impropers,
+        }[kind]
+        assert typed.get_array(_topology.TOPOLOGY_TYPE_ARRAYS[kind]).tolist() == [
+            1
+        ] * len(entries)
+
+
+def test_user_supplied_bond_types_kept_when_backend_has_no_bonded_labels(
+    aiida_profile, stub_backend
+):
+    structure = make_structure(
+        water_atoms([1.0, 1.0, 1.0]),
+        bonds=water_bonds(0),
+        extra_arrays={"bond_types": np.array([2, 2])},
+    )
+
+    result = lammps_typing(structure=structure)
+
+    assert result["structure"].get_array("bond_types").tolist() == [2, 2]
+    # angle types still default to 1
+    assert result["structure"].get_array("angle_types").tolist() == [1]
+
+
+def test_bonded_types_wrong_length_raises(aiida_profile, monkeypatch):
+    backend = StubBackend(bonded_types={"bonds": ["only-one-label"]})
+    monkeypatch.setitem(FORCE_FIELD_BACKENDS, "opls-aa", backend)
+    atoms, bonds = chain_box(1, 4)  # 3 bonds in the representative
+    structure = make_structure(atoms, bonds=bonds)
+
+    with pytest.raises(TypingError, match="bond"):
+        lammps_typing(structure=structure)
+
+
+def test_bonded_types_unknown_kind_raises(aiida_profile, monkeypatch):
+    backend = StubBackend(bonded_types={"bogus": [1, 2, 3]})
+    monkeypatch.setitem(FORCE_FIELD_BACKENDS, "opls-aa", backend)
+    atoms, bonds = chain_box(1, 4)
+    structure = make_structure(atoms, bonds=bonds)
+
+    with pytest.raises(TypingError, match="bogus"):
+        lammps_typing(structure=structure)

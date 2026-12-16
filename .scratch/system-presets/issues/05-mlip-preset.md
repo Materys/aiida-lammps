@@ -7,10 +7,14 @@
 
 **Blocked by:** 01 (preset registry core)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] mlip preset + MLIP potential + opt-in -> golden `input.in` identical to today's gated MLIP path
 - [ ] mlip preset + non-MLIP potential -> `InputValidationError`
 - [ ] mlip preset + MLIP potential without `allow_unsafe_potentials` -> `InputValidationError`
 - [ ] Structure with or without connectivity both accepted (bonds never rendered)
 - [ ] Validator unit tests for each rejection message
+
+---
+
+**Resolution (ticket 05):** Implemented in ticket 05 slice: bundled `mlip` preset formalizing the MLIP gate (is_mlip + scan verdict + allow_unsafe_potentials), golden byte-identical to the gated no-system path (tests/test_preset_mlip.py).

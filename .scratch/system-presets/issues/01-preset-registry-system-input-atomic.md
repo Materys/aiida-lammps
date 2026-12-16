@@ -15,7 +15,7 @@ entry and changes nothing.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] Golden `input.in` + `structure.dat` with `system={'preset': 'atomic'}` are byte-identical to a run without `system`
 - [ ] Omitting `system` entirely keeps current behavior byte-identical (no regression in existing golden tests)
@@ -25,3 +25,7 @@ entry and changes nothing.
 - [ ] An injected denylisted command is still rejected (injection happens before validation, never after)
 - [ ] Conflicting user `atom_style` vs preset `atom_style` -> `InputValidationError`; identical value -> injection skipped
 - [ ] Validator unit tests (seam 2) cover all the error messages above
+
+---
+
+**Resolution (ticket 01):** Implemented in ticket 01 slice: preset registry (bundled JSON table + `aiida_lammps.system_presets` entry-point group), optional `system` Dict input on `lammps.base`, injection-before-validation pipeline in both the namespace validator and `prepare_for_submission`, `atomic` tracer bullet byte-identical to a no-system run (golden tests in tests/test_presets.py).

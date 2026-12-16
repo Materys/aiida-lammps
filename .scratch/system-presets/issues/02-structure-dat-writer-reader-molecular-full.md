@@ -11,7 +11,7 @@ StructureData (charges, molecule IDs, topology). The `atomic`/`charge` output st
 
 **Blocked by:** None (can start immediately — the writer filters on the atom_style argument itself)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] Golden `structure.dat` for a small molecule with a bonds array under `atom_style full`: header counts, Masses, Atoms with `id molecule type q x y z`, Bonds section
 - [ ] `atom_style charge` never emits topology sections even when a `bonds` array is present on the structure
@@ -20,3 +20,7 @@ StructureData (charges, molecule IDs, topology). The `atomic`/`charge` output st
 - [ ] Round-trip: parse(write_data output of a full run) preserves charges, molecule IDs, topology
 - [ ] Existing atomic/charge golden tests unchanged (byte-identical)
 - [ ] No `extra/bond/per/atom` emitted (read_data auto-sizes per-atom bond storage)
+
+---
+
+**Resolution (ticket 02):** Implemented in ticket 02 slice: `generate_lammps_structure`/`parse_lammps_data_file` extended to `molecular`/`full` (q column, molecule column, Bonds/Angles/Dihedrals/Impropers sections + type arrays, image flags, Atom Type Labels); round-trip covered by parser tests.

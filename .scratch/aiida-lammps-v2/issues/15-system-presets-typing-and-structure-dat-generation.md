@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # LLV2-15 — `system.preset` initialization modes, auto-typing, and preset-driven `structure.dat`
 
@@ -122,3 +122,12 @@ generation. Depends on the aiida-core fork's arbitrary StructureData arrays
 
 - Bond perception from positions (bonds are user input).
 - `special_bonds reaxff` (no such keyword in the pinned LAMMPS; reactive uses defaults).
+
+---
+
+**Resolution:** all child tickets 01-10 resolved on the `v2-system-presets` integration branch
+(final slice `v2sp-t10`: coeff-file extraction, topology typing, consolidated per-preset E2E
+golden smoke tests, docs topic page `docs/source/topics/system_presets.md`). Spec seams green:
+golden `prepare_for_submission` outputs per preset, namespace-validator error tests, stubbed
+typing-core tests; suite 305 passed / 1 skipped / 4 deselected. Known remaining gaps are
+documented in the docs limitations section (hybrid deferred; TraPPE shipped-params gap).
