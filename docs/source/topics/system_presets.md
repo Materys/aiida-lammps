@@ -85,8 +85,12 @@ potential = result["potential"] # LammpsPotentialData carrying the force-field f
 ```
 
 - inputs: a `StructureData` with a `bonds` array (required) and a `force_field` name (default
-  `"opls-aa"`). Bundled/registered: `"opls-aa"` (Foyer), `"smirnoff"` (OpenFF Sage), `"trappe"`
-  (united-atom, q=0). Dynamic families (parameter files loaded lazily, only when used):
+  `"opls-aa"`). Bundled registry: `"opls-aa"`/`"oplsaa"` (Foyer OPLS-AA), `"smirnoff"`/`"sage"`/
+  `"smirnoff-2.2.1"`, `"2.2.0"`, `"2.1.0"`, `"2.0.0"` and `"openff-<version>"` (OpenFF Sage),
+  `"parsley"`/`"smirnoff-1.5.1"`/`"1.4.0"` (OpenFF Parsley), `"uff"`, `"dreiding"`, `"amber14"`,
+  `"charmm36"` (OpenMM XML via Foyer), `"trappe"` (united-atom, q=0), `"espaloma"` (ML, via
+  `openff-esp`). Versioned offxml names depend on the installed `openff-forcefields` package;
+  `uff`/`dreiding`/`amber14`/`charmm36` on the installed `openmm` package. Dynamic families (parameter files loaded lazily, only when used):
   `"smirnoff:<offxml-name>"` / `"openff:<offxml-name>"` for any offxml shipped by
   `openff-forcefields` (Sage `openff-2.x`, Parsley `openff-1.x`, ...; default `openff-2.1.0`),
   `"foyer:<builtin-or-xml-path>"` for any OpenMM XML force field (foyer builtins such as
