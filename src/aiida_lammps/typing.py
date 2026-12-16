@@ -137,6 +137,28 @@ DEFAULT_PAIR_STYLES = {
     "trappe": "lj/cut",
 }
 
+#: Charge-free families: no Coulomb term, plain LJ.
+_CHARGE_FREE_PREFIXES = ("trappe", "uff", "dreiding")
+
+
+def _default_pair_style(ff_name: str) -> str:
+    """Family-aware default LAMMPS pair style for a force-field name.
+
+    Exact entries of :data:`DEFAULT_PAIR_STYLES` win; otherwise the family is
+    derived from the name (dynamic ``prefix:name`` forms included): CHARMM ->
+    ``lj/charmm/coul/long``, charge-free families (TraPPE/UFF/Dreiding) -> ``lj/cut``,
+    everything else (OPLS/AMBER/GAFF/SMIRNOFF/OpenFF, all charge-bearing) ->
+    ``lj/cut/coul/long``.
+    """
+    if ff_name in DEFAULT_PAIR_STYLES:
+        return DEFAULT_PAIR_STYLES[ff_name]
+    base = ff_name.split(":")[-1].lower()
+    if base.startswith(_CHARGE_FREE_PREFIXES):
+        return "lj/cut"
+    if base.startswith("charmm"):
+        return "lj/charmm/coul/long"
+    return "lj/cut/coul/long"
+
 
 class TypingError(ValueError):
     """Raised when typing cannot proceed or the force field cannot type an atom."""
@@ -575,9 +597,7 @@ def _make_potential(
         )
         filename = f"{ff_name}.ff"
     node = LammpsPotentialData(io.BytesIO(content), filename=filename)
-    node.base.attributes.set(
-        KEY_PAIR_STYLE, pair_style or DEFAULT_PAIR_STYLES.get(ff_name, "")
-    )
+    node.base.attributes.set(KEY_PAIR_STYLE, pair_style or _default_pair_style(ff_name))
     node.base.attributes.set(
         KEY_SPECIES,
         sorted({_element(structure, i) for i in range(len(structure.sites))}),
@@ -996,7 +1016,7 @@ def _backend_foyer(
         np.asarray(labels, dtype=object),
         charges,
         _serialize_force_field(force_field),
-        "lj/cut/coul/long",
+        "",  # pair style falls back to _default_pair_style(ff_name)
         coeff_file=coeff_file,
         bonded_types=bonded_types,
     )
@@ -1118,7 +1138,7 @@ def _backend_openff_smirnoff(
         np.asarray(labels, dtype=object),
         charges,
         _serialize_force_field(force_field),
-        "lj/cut/coul/long",
+        "",  # pair style falls back to _default_pair_style(ff_name)
         coeff_file=coeff_file,
         bonded_types=bonded_types,
     )
