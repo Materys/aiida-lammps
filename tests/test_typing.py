@@ -378,23 +378,35 @@ def test_missing_bonds_array_raises(aiida_profile, stub_backend):
 # ---------------------------------------------------------------------------
 
 
-def test_trappe_backend_united_atom_zero_charges(aiida_profile):
-    """The bundled 'trappe' backend needs no optional package: q = 0, UA labels."""
-    atoms, bonds = chain_box(n_chains=2, n=4)
-    structure = make_structure(atoms, bonds=bonds)
+def test_removed_and_free_form_names_are_rejected(aiida_profile):
+    """The registry is static: legacy/charge-free FF names and the old free-form
+    'prefix:<spec>' syntax are all unknown now."""
+    from aiida_lammps.typing import get_force_field_backend
 
-    result = lammps_typing(structure=structure, force_field=orm.Str("trappe"))
-
-    typed = result["structure"]
-    charges = typed.get_array("charges")
-    assert np.allclose(charges, 0.0)  # united-atom TraPPE: q = 0
-    # chain ends (1 bond) and inner atoms (2 bonds) get distinct UA labels
-    labels = {
-        int(t): typed.get_kind(site.kind_name).properties["lammps_type"]
-        for site, t in zip(typed.sites, typed.get_array("typing"))
-    }
-    assert sorted(set(labels.values())) == ["C1", "C2"]
-    assert result["potential"].pair_style == "lj/cut"
+    for name in (
+        "trappe",
+        "espaloma",
+        "uff",
+        "dreiding",
+        "charmm36m",
+        "amber03",
+        "amber10",
+        "amber99sb",
+        "amber99sbildn",
+        "smirnoff99frosst",
+        "gaff",
+        "gaff2",
+        "gaff-bcc",
+        "smirnoff-2.2.1",
+        "smirnoff:openff-2.2.0",
+        "openff:openff-1.5.1",
+        "foyer:oplsaa",
+        "foyer:ommff:gaff-2.4.xml",
+        "espaloma:latest",
+    ):
+        assert name not in FORCE_FIELD_BACKENDS, name
+        with pytest.raises(TypingError, match="unknown force field"):
+            get_force_field_backend(name)
 
 
 def test_missing_typing_extra_raises_actionable_error(aiida_profile):
@@ -432,6 +444,76 @@ def test_foyer_oplsaa_ethanol_integration(aiida_profile):
     # OPLS-AA charges are conservative
     assert abs(float(charges.sum())) < 1e-6
     assert isinstance(result["potential"], LammpsPotentialData)
+
+
+def test_openmm_charmm36_ethanol_integration(aiida_profile):
+    """Ethanol through the OpenMM-direct backend: charmm36 bundles CGenFF, whose UNK
+    template matches arbitrary small molecules by graph (charges from the XML)."""
+    pytest.importorskip("openmm")
+    pytest.importorskip("parmed")
+    structure = make_structure(ethanol_atoms([2.0, 2.0, 2.0]), bonds=ethanol_bonds(0))
+
+    result = lammps_typing(structure=structure, force_field=orm.Str("charmm36"))
+
+    typed = result["structure"]
+    charges = typed.get_array("charges")
+    assert charges.shape == (9,)
+    assert abs(float(charges.sum())) < 1e-6  # CGenFF charges are conservative
+    labels = {
+        typed.get_kind(s.kind_name).properties["lammps_type"] for s in typed.sites
+    }
+    assert all(labels) and all(isinstance(l, str) for l in labels)
+    assert result["potential"].pair_style == "lj/charmm/coul/long"
+
+
+def test_openmm_tip3p_water_integration(aiida_profile):
+    """A water molecule through the standalone tip3p water model (charges in the XML)."""
+    pytest.importorskip("openmm")
+    pytest.importorskip("parmed")
+    structure = make_structure(water_atoms([2.0, 2.0, 2.0]), bonds=water_bonds(0))
+
+    result = lammps_typing(structure=structure, force_field=orm.Str("tip3p"))
+
+    charges = result["structure"].get_array("charges")
+    assert np.allclose(charges, [-0.834, 0.417, 0.417], atol=1e-3)
+
+
+def test_openmm_untypable_molecule_raises_typing_error(aiida_profile):
+    """amber19 has no template matching ethanol -> a clean TypingError, not a raw error."""
+    pytest.importorskip("openmm")
+    pytest.importorskip("parmed")
+    structure = make_structure(ethanol_atoms([2.0, 2.0, 2.0]), bonds=ethanol_bonds(0))
+
+    with pytest.raises(TypingError, match="could not type"):
+        lammps_typing(structure=structure, force_field=orm.Str("amber19"))
+
+
+def test_openff_smirnoff_ethanol_integration(aiida_profile):
+    """Ethanol through the real OpenFF SMIRNOFF backend (default openff-2.3.0).
+    Skipped without the toolkit, or when the toolkit cannot assign am1bcc charges
+    (toolkit < 0.19 needs AmberTools on PATH for that)."""
+    pytest.importorskip("openff.toolkit")
+    pytest.importorskip("rdkit")
+    structure = make_structure(ethanol_atoms([2.0, 2.0, 2.0]), bonds=ethanol_bonds(0))
+
+    try:
+        result = lammps_typing(structure=structure, force_field=orm.Str("smirnoff"))
+    except TypingError as exc:
+        if "am1bcc" in str(exc) or "AmberTools" in str(exc):
+            pytest.skip(
+                "this openff-toolkit cannot assign am1bcc charges without AmberTools"
+            )
+        raise
+
+    typed = result["structure"]
+    charges = typed.get_array("charges")
+    assert charges.shape == (9,)
+    assert abs(float(charges.sum())) < 1e-6  # am1bcc charges are conservative
+    labels = {
+        typed.get_kind(s.kind_name).properties["lammps_type"] for s in typed.sites
+    }
+    assert all(labels) and all(l.startswith("[") for l in labels)  # SMIRKS labels
+    assert result["potential"].pair_style == "lj/cut/coul/long"
 
 
 # ---------------------------------------------------------------------------
@@ -699,14 +781,14 @@ def test_bonded_types_unknown_kind_raises(aiida_profile, monkeypatch):
         lammps_typing(structure=structure)
 
 
-def test_typed_output_kind_properties_and_labels_section(aiida_profile):
+def test_typed_output_kind_properties_and_labels_section(aiida_profile, stub_backend):
     """Contract: lammps_type = FF label string (writer type key + Atom Type Labels),
     potential_symbol = element (species check passes on the typing output)."""
     from aiida_lammps.data.potential import check_species
     from aiida_lammps.parsers.utils import generate_lammps_structure
 
     structure = make_structure(ethanol_atoms([0.0, 0.0, 0.0]), bonds=ethanol_bonds(0))
-    result = lammps_typing(structure=structure, force_field=orm.Str("trappe"))
+    result = lammps_typing(structure=structure)  # default 'opls-aa' -> stub
     typed = result["structure"]
     potential = result["potential"]
     for site in typed.sites:
@@ -723,18 +805,24 @@ def test_typed_output_kind_properties_and_labels_section(aiida_profile):
         assert label[0] in ("C", "H", "O"), f"label {label!r} is not an FF label"
 
 
-def test_force_field_name_resolution_dynamic_families():
+def test_force_field_name_resolution_registered_names_only():
     from aiida_lammps.typing import get_force_field_backend
 
     for name in (
         "opls-aa",
+        "oplsaa",
         "smirnoff",
-        "smirnoff:openff-2.2.0",
-        "openff:openff-1.5.1",
-        "foyer:uff",
-        "foyer:/usr/share/openmm/app/data/amber14/protein.ff14SB.xml",
-        "trappe",
-        "espaloma:latest",
+        "sage",
+        "parsley",
+        "openff-2.3.0",
+        "amber19",
+        "amber14",
+        "charmm36",
+        "charmm36-2024",
+        "lipid21",
+        "tip3p",
+        "gaff2-bcc",
+        "gaff2-resp",
     ):
         assert callable(get_force_field_backend(name)), name
     with pytest.raises(TypingError, match="unknown force field"):
@@ -747,24 +835,28 @@ def test_backends_are_lazy_engines_imported_only_on_use(monkeypatch):
 
     from aiida_lammps.typing import get_force_field_backend
 
-    for name in ("smirnoff:openff-2.2.0", "foyer:uff", "opls-aa"):
+    for name in ("smirnoff", "amber19", "opls-aa"):
         get_force_field_backend(name)
     assert "foyer" not in sys.modules
+    assert "openmm" not in sys.modules
     assert not any(m.startswith("openff") for m in sys.modules)
 
     # block the engines: calling the resolved backend must raise a clear TypingError
     monkeypatch.setitem(sys.modules, "openff.toolkit", None)
     monkeypatch.setitem(sys.modules, "foyer", None)
+    monkeypatch.setitem(sys.modules, "openmm", None)
     structure = make_structure(ethanol_atoms([0.0, 0.0, 0.0]), bonds=ethanol_bonds(0))
     inference = topology.infer_molecules(structure)
     atoms = list(range(len(structure.sites)))
     with pytest.raises(TypingError, match="openff-toolkit"):
-        get_force_field_backend("smirnoff:openff-2.2.0")(structure, atoms, inference)
+        get_force_field_backend("smirnoff")(structure, atoms, inference)
     with pytest.raises(TypingError, match="foyer"):
-        get_force_field_backend("foyer:uff")(structure, atoms, inference)
+        get_force_field_backend("opls-aa")(structure, atoms, inference)
+    with pytest.raises(TypingError, match="openmm"):
+        get_force_field_backend("amber19")(structure, atoms, inference)
 
 
-def test_bundled_force_field_registry_expanded_and_lazy():
+def test_bundled_force_field_registry_static_and_lazy():
     """The bundled registry lists the concrete FF names; registering/resolving them
     must not import any engine package or parse parameter files."""
     import sys
@@ -777,33 +869,24 @@ def test_bundled_force_field_registry_expanded_and_lazy():
         "smirnoff",
         "sage",
         "parsley",
-        "trappe",
-        "amber14",
-        "uff",
-        "dreiding",
-        "charmm36",
-        "charmm36m",
-        "amber03",
-        "amber10",
-        "amber99sb",
-        "amber99sbildn",
-        "smirnoff99frosst",
-        "espaloma",
-        "gaff-bcc",
-        "gaff2-bcc",
-        "gaff2-resp",
-        "smirnoff-2.2.1",
-        "smirnoff-2.2.0",
-        "smirnoff-2.1.0",
-        "smirnoff-2.0.0",
-        "smirnoff-1.5.1",
-        "smirnoff-1.4.0",
+        "openff-2.3.0",
         "openff-2.2.1",
         "openff-2.2.0",
         "openff-2.1.0",
         "openff-2.0.0",
+        "openff-1.5.1",
+        "amber19",
+        "amber14",
+        "charmm36",
+        "charmm36-2024",
+        "lipid17",
+        "lipid21",
+        "tip3p",
+        "spce",
+        "gaff2-bcc",
+        "gaff2-resp",
     }
-    assert expected <= set(FORCE_FIELD_BACKENDS)
+    assert expected == set(FORCE_FIELD_BACKENDS)
     for name in expected:
         assert callable(get_force_field_backend(name))
     assert "foyer" not in sys.modules
@@ -814,20 +897,24 @@ def test_bundled_force_field_registry_expanded_and_lazy():
 def test_default_pair_style_is_family_aware():
     from aiida_lammps.typing import _default_pair_style
 
-    assert _default_pair_style("opls-aa") == "lj/cut/coul/long"
-    assert _default_pair_style("trappe") == "lj/cut"
-    assert _default_pair_style("uff") == "lj/cut"
-    assert _default_pair_style("dreiding") == "lj/cut"
-    assert (
-        _default_pair_style("foyer:ommff:gaff-2.4.xml") == "lj/cut"
-    )  # bare GAFF XML, explicit path
+    # every registered FF is charge-bearing -> lj/cut/coul/long ...
+    for name in (
+        "opls-aa",
+        "smirnoff",
+        "sage",
+        "openff-2.3.0",
+        "amber19",
+        "amber14",
+        "lipid21",
+        "tip3p",
+        "spce",
+        "gaff2-bcc",
+        "gaff2-resp",
+    ):
+        assert _default_pair_style(name) == "lj/cut/coul/long", name
+    # ... except the CHARMM family
     assert _default_pair_style("charmm36") == "lj/charmm/coul/long"
-    assert _default_pair_style("smirnoff") == "lj/cut/coul/long"
-    assert _default_pair_style("smirnoff:openff-2.2.0") == "lj/cut/coul/long"
-    assert _default_pair_style("sage") == "lj/cut/coul/long"
-    assert _default_pair_style("gaff-bcc") == "lj/cut/coul/long"  # antechamber charges
-    assert _default_pair_style("gaff2-resp") == "lj/cut/coul/long"
-    assert _default_pair_style("amber14") == "lj/cut/coul/long"
+    assert _default_pair_style("charmm36-2024") == "lj/charmm/coul/long"
 
 
 def test_make_potential_uses_family_default_pair_style():
@@ -835,21 +922,21 @@ def test_make_potential_uses_family_default_pair_style():
 
     structure = make_structure(ethanol_atoms([0.0, 0.0, 0.0]), bonds=ethanol_bonds(0))
     # backend reports no pair style -> family default by ff name
-    node = _make_potential("uff", b"# ff\n", "", structure, {"1": "c3"})
-    assert node.pair_style == "lj/cut"
+    node = _make_potential("amber19", b"# ff\n", "", structure, {"1": "CT"})
+    assert node.pair_style == "lj/cut/coul/long"
     node = _make_potential("charmm36", b"# ff\n", "", structure, {"1": "C"})
     assert node.pair_style == "lj/charmm/coul/long"
-    node = _make_potential(
-        "smirnoff:openff-2.2.0", b"# ff\n", "", structure, {"1": "[H]"}
-    )
+    node = _make_potential("openff-2.3.0", b"# ff\n", "", structure, {"1": "[H]"})
     assert node.pair_style == "lj/cut/coul/long"
     # a backend-reported pair style always wins
-    node = _make_potential("uff", b"# ff\n", "lj/cut/coul/long", structure, {"1": "c3"})
-    assert node.pair_style == "lj/cut/coul/long"
+    node = _make_potential(
+        "amber19", b"# ff\n", "lj/charmm/coul/long", structure, {"1": "CT"}
+    )
+    assert node.pair_style == "lj/charmm/coul/long"
 
 
 def test_gaff_bcc_requires_ambertools(monkeypatch):
-    """gaff-bcc raises a clear TypingError when antechamber/parmchk2 are not on PATH."""
+    """gaff2-bcc raises a clear TypingError when antechamber/parmchk2 are not on PATH."""
     import shutil
     import sys
 
@@ -858,26 +945,7 @@ def test_gaff_bcc_requires_ambertools(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name: None)
     structure = make_structure(ethanol_atoms([0.0, 0.0, 0.0]), bonds=ethanol_bonds(0))
     inference = topology.infer_molecules(structure)
-    backend = get_force_field_backend("gaff-bcc")
+    backend = get_force_field_backend("gaff2-bcc")
     with pytest.raises(TypingError, match="AmberTools"):
         backend(structure, list(range(len(structure.sites))), inference)
     assert "parmed" not in sys.modules
-
-
-def test_charge_free_ffs_not_in_bundled_registry():
-    """Bare charge-free FFs (uff/dreiding/gaff XML) must not be offered by name."""
-    from aiida_lammps.typing import (
-        FORCE_FIELD_BACKENDS,
-        TypingError,
-        get_force_field_backend,
-    )
-
-    for name in ("gaff", "gaff2", "gaff-2.2"):  # bare GAFF XML stays unregistered
-        assert name not in FORCE_FIELD_BACKENDS
-        with pytest.raises(TypingError):
-            get_force_field_backend(name)
-    # uff/dreiding ARE first-class (q=0 is intended for their nonpolar scope)
-    assert callable(get_force_field_backend("uff"))
-    assert callable(get_force_field_backend("dreiding"))
-    # bare GAFF XML reachable only explicitly via the dynamic foyer path
-    assert callable(get_force_field_backend("foyer:ommff:gaff-2.4.xml"))

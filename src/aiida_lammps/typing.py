@@ -56,16 +56,31 @@ raised only when typing itself is impossible (missing engine), never because
 coeff extraction failed.
 
 Force-field backends live in the injectable :data:`FORCE_FIELD_BACKENDS`
-registry (name -> callable). Bundled backends: ``'opls-aa'`` (Foyer, lazy import),
-``'smirnoff'`` (OpenFF toolkit, lazy import), ``'trappe'`` (united-atom
-parameters with q=0, no extra dependency). A backend is called as
-``backend(structure, atoms, inference)`` with ``atoms`` the representative
-molecule's atom indices and must return a mapping (or :class:`ForceFieldResult`)
-with per-representative-atom ``atom_types`` labels (``None`` marks an atom the
-force field cannot type), ``charges``, and optionally ``potential_file``
-(bytes) and ``pair_style``. Atoms the chosen force field cannot type raise a
-:class:`TypingError` naming the atoms and suggesting the alternative force
-field.
+registry (name -> callable). The bundled registry is **static**: every
+supported force field is registered under a fixed name (see the bottom of this
+module) — there is no free-form ``prefix:<spec>`` syntax. Three engine
+families, all imported lazily on first use of a name:
+
+- ``openff-<version>`` / ``smirnoff`` / ``sage`` / ``parsley`` — SMIRNOFF
+  offxml via the OpenFF toolkit (``openff-<version>`` names the offxml shipped
+  by ``openff-forcefields``; ``smirnoff`` defaults to the latest stable one).
+- ``opls-aa`` / ``oplsaa`` — OPLS-AA via Foyer (SMARTS-based OpenMM XML).
+- ``amber19`` / ``amber14`` / ``charmm36`` / ``charmm36-2024`` / ``lipid17`` /
+  ``lipid21`` / water models (``tip3p``, ``spce``) —
+  template-based OpenMM XML typed **directly with ``openmm.app.ForceField``**
+  (charges are in the XML files; no AmberTools needed).
+- ``gaff2-bcc`` / ``gaff2-resp`` — GAFF2 with real charges via AmberTools
+  ``antechamber`` (the canonical GAFF charge model; more reliable for GAFF than
+  the OpenFF route, which itself needs AmberTools for am1bcc).
+
+A backend is called as ``backend(structure, atoms, inference)`` with
+``atoms`` the representative molecule's atom indices and must return a
+mapping (or :class:`ForceFieldResult`) with per-representative-atom
+``atom_types`` labels (``None`` marks an atom the force field cannot type),
+``charges``, and optionally ``potential_file`` (bytes) and ``pair_style``.
+Atoms the chosen force field cannot type raise a :class:`TypingError` naming
+the atoms and suggesting the alternative force field. Custom force fields are
+added with :func:`register_force_field`.
 
 .. note::
     A calcfunction runs in the Python environment of the profile that executes
@@ -135,30 +150,19 @@ DEFAULT_FORCE_FIELD = "opls-aa"
 DEFAULT_PAIR_STYLES = {
     "opls-aa": "lj/cut/coul/long",
     "smirnoff": "lj/cut/coul/long",
-    "trappe": "lj/cut",
 }
-
-#: Charge-free families: no Coulomb term, plain LJ. GAFF's bare XML (openmmforcefields)
-#: carries q=0 as well — AM1-BCC charges require AmberTools antechamber on top, i.e. a
-#: custom backend that can also report its own pair_style.
-_CHARGE_FREE_PREFIXES = ("trappe", "uff", "dreiding", "gaff")
 
 
 def _default_pair_style(ff_name: str) -> str:
     """Family-aware default LAMMPS pair style for a force-field name.
 
-    Exact entries of :data:`DEFAULT_PAIR_STYLES` win; otherwise the family is
-    derived from the name (dynamic ``prefix:name`` forms included): CHARMM ->
-    ``lj/charmm/coul/long``, charge-free families (TraPPE/UFF/Dreiding) -> ``lj/cut``,
-    everything else (OPLS/AMBER/GAFF/SMIRNOFF/OpenFF, all charge-bearing) ->
-    ``lj/cut/coul/long``.
+    Exact entries of :data:`DEFAULT_PAIR_STYLES` win; CHARMM-family names get
+    ``lj/charmm/coul/long``; everything else registered is charge-bearing
+    (OPLS/AMBER/CHARMM/GAFF-bcc/SMIRNOFF/water models) -> ``lj/cut/coul/long``.
     """
     if ff_name in DEFAULT_PAIR_STYLES:
         return DEFAULT_PAIR_STYLES[ff_name]
-    base = ff_name.split(":")[-1].lower()
-    if base.startswith(_CHARGE_FREE_PREFIXES) and not base.endswith(("-bcc", "-resp")):
-        return "lj/cut"
-    if base.startswith("charmm"):
+    if ff_name.lower().startswith("charmm"):
         return "lj/charmm/coul/long"
     return "lj/cut/coul/long"
 
@@ -222,7 +226,7 @@ def register_force_field(name: str, backend: ForceFieldBackend) -> None:
     FORCE_FIELD_BACKENDS[name] = backend
 
 
-DEFAULT_OPENFF_FORCE_FIELD = "openff-2.1.0"  # Sage
+DEFAULT_OPENFF_FORCE_FIELD = "openff-2.3.0"  # latest stable Sage-line offxml
 
 
 @functools.lru_cache(maxsize=None)
@@ -237,79 +241,93 @@ def _load_openff_force_field(ff_name: str):
 
 
 def _openmm_data_path(rel: str) -> str:
-    """Resolve ``rel`` against openmm's app-data dir (lazy import of openmm)."""
-    import os
+    """Resolve ``rel`` against openmm's app-data dir (lazy; namespace-package safe)."""
+    import importlib.resources
 
-    import openmm.app.data
-
-    return os.path.join(os.path.dirname(openmm.app.data.__file__), rel)
+    return str(importlib.resources.files("openmm.app.data") / rel)
 
 
 def _openmmforcefields_xml(name: str) -> str:
-    """Resolve an XML shipped by the ``openmmforcefields`` package (GAFF2, CHARMM, ...)
-    lazily via importlib.resources."""
+    """Resolve an XML shipped by the ``openmmforcefields`` package under ``ffxml/``
+    (GAFF2, CHARMM, lipids, ...) lazily via importlib.resources."""
     import importlib.resources
 
-    return str(importlib.resources.files("openmmforcefields") / name)
+    return str(importlib.resources.files("openmmforcefields") / "ffxml" / name)
+
+
+def _resolve_ff_files(ff_spec: str) -> list[str]:
+    """Resolve a comma-separated force-field spec to concrete file paths / URLs.
+
+    Each part is either ``openmm-data:<rel>`` (openmm's app-data dir),
+    ``ommff:<rel>`` (the openmmforcefields package's ``ffxml`` dir), a plain
+    path/URL, or a builtin engine name (kept as-is; only meaningful to the
+    engine that consumes it).
+    """
+    resolved = []
+    for part in ff_spec.split(","):
+        part = part.strip()
+        if part.startswith("openmm-data:"):
+            resolved.append(_openmm_data_path(part[len("openmm-data:") :]))
+        elif part.startswith("ommff:"):
+            resolved.append(_openmmforcefields_xml(part[len("ommff:") :]))
+        else:
+            resolved.append(part)
+    return resolved
 
 
 @functools.lru_cache(maxsize=None)
 def _load_foyer_force_field(ff_spec: str):
     """Build a Foyer ForceField. LAZY: imports foyer and parses the XML only on first
     use of a given spec, then cached in-process. ``ff_spec`` is a builtin foyer name
-    (e.g. 'oplsaa'), a path/URL to an OpenMM XML file, a comma-separated list of such
-    files, or 'openmm-data:<rel>' (resolved against openmm's app-data dir, optionally
-    comma-separated)."""
+    (e.g. 'oplsaa') or a comma-separated list of OpenMM XML files given as plain
+    paths/URLs, 'openmm-data:<rel>' or 'ommff:<rel>' (see :func:`_resolve_ff_files`)."""
     import foyer
 
-    specs = [part.strip() for part in ff_spec.split(",")]
-    resolved = [
-        _openmm_data_path(part[len("openmm-data:") :])
-        if part.startswith("openmm-data:")
-        else part
-        for part in specs
-    ]
+    resolved = _resolve_ff_files(ff_spec)
     if len(resolved) == 1 and not (
         resolved[0].endswith(".xml")
         or resolved[0].startswith(("http://", "https://", "/"))
     ):
         return foyer.Forcefield(name=resolved[0])
-    return foyer.Forcefield(forcefield_files=resolved)
+    # File-based specs are validated by the engine that ships them: openmm 8.x XMLs
+    # carry <Info>/<Residues> elements foyer's bundled ff.xsd does not know, so
+    # validating here would only fail spuriously.
+    return foyer.Forcefield(forcefield_files=resolved, validation=False)
+
+
+@functools.lru_cache(maxsize=None)
+def _load_openmm_force_field(ff_spec: str):
+    """Build an ``openmm.app.ForceField``. LAZY: imports openmm and parses the XML
+    only on first use of a given spec, then cached in-process. ``ff_spec`` is a
+    comma-separated list of XML files ('openmm-data:<rel>', 'ommff:<rel>' or plain
+    paths; see :func:`_resolve_ff_files`)."""
+    from openmm import app
+
+    return app.ForceField(*_resolve_ff_files(ff_spec))
 
 
 def get_force_field_backend(name: str) -> ForceFieldBackend:
-    """Return the backend for ``name``.
+    """Return the backend registered under ``name``.
 
-    Exact registered names (``opls-aa``, ``trappe``, ``smirnoff``, plus anything added
-    via :func:`register_force_field`) resolve directly. Dynamic families:
-
-    - ``smirnoff`` / ``smirnoff:<ff>`` / ``openff:<ff>``: any OpenFF offxml (Sage
-      ``openff-2.x``, Parsley ``openff-1.x``, ... shipped by ``openff-forcefields``);
-      default ``openff-2.1.0``.
-    - ``foyer:<spec>``: any OpenMM XML force field (foyer builtin name like ``oplsaa``,
-      a path to an XML, ``openmm-data:<rel>`` for openmm's app-data dir,
-      ``ommff:<xml>`` for the openmmforcefields package, e.g. GAFF2).
-    - ``espaloma:<model>``: ML force field via ``openff-esp`` (best effort; register a
-      custom backend with :func:`register_force_field` for full control).
+    The bundled registry is static (see the bottom of this module): ``opls-aa``,
+    ``smirnoff``/``sage``/``parsley``/``openff-<version>``, the OpenMM-direct
+    template force fields (``amber19``, ``amber14``, ``charmm36``,
+    ``charmm36-2024``, ``lipid17``, ``lipid21``, ``tip3p``/``spce``), and
+    ``gaff2-bcc``/``gaff2-resp`` — plus anything added via
+    :func:`register_force_field`. There is deliberately no free-form
+    ``prefix:<spec>`` syntax: register the exact name you want to use.
 
     Engine packages and parameter files are imported/parsed LAZILY, only when the
     resolved backend is actually called (and cached in-process afterwards).
 
-    :raises TypingError: if ``name`` matches nothing.
+    :raises TypingError: if ``name`` is not registered.
     """
     if name in FORCE_FIELD_BACKENDS:
         return FORCE_FIELD_BACKENDS[name]
-    if name == "smirnoff" or name.startswith(("smirnoff:", "openff:")):
-        ff = name.split(":", 1)[1] if ":" in name else DEFAULT_OPENFF_FORCE_FIELD
-        return _make_openff_backend(ff)
-    if name.startswith("foyer:"):
-        return _make_foyer_backend(name.split(":", 1)[1])
-    if name.startswith("espaloma:"):
-        return _make_espaloma_backend(name.split(":", 1)[1] or "latest")
     raise TypingError(
-        f"unknown force field {name!r}; registered: {sorted(FORCE_FIELD_BACKENDS)}; "
-        "dynamic families: 'smirnoff[:<offxml-name>]' (default "
-        f"{DEFAULT_OPENFF_FORCE_FIELD}), 'foyer:<builtin-or-xml-path>', 'espaloma:<model>'"
+        f"unknown force field {name!r}; registered force fields: "
+        f"{sorted(FORCE_FIELD_BACKENDS)}; register a custom one with "
+        "register_force_field(name, backend)"
     )
 
 
@@ -806,7 +824,9 @@ def lammps_typing(
         ``typing`` array.
     :param force_field: name of the force field to apply (default
         ``'opls-aa'``); one of the registered :data:`FORCE_FIELD_BACKENDS`
-        (``'opls-aa'`` via Foyer, ``'smirnoff'`` via OpenFF, ``'trappe'``).
+        (``'opls-aa'`` via Foyer, ``'smirnoff'``/``openff-*`` via OpenFF,
+        ``'amber19'``/``'charmm36'``/... via OpenMM directly, ``'gaff2-bcc'``
+        via AmberTools).
     :returns: ``{'structure': typed StructureData, 'potential':
         LammpsPotentialData with the force-field file}``; only ``'structure'``
         (a copy with the typing unchanged) when the input was already typed.
@@ -920,6 +940,20 @@ def _parmed_term_label(term) -> str | None:
     return str(ptype)
 
 
+def _term_atoms(term) -> list:
+    """Atoms of a parmed bond/angle/dihedral/improper (parmed 3.x ``.atoms`` or
+    4.x ``atom1..N``)."""
+    term_atoms = getattr(term, "atoms", None)
+    if term_atoms is not None:
+        return list(term_atoms)
+    out = []
+    idx = 1
+    while hasattr(term, f"atom{idx}"):
+        out.append(getattr(term, f"atom{idx}"))
+        idx += 1
+    return out
+
+
 def _parmed_bonded_types(typed, inference, derived, atoms) -> dict[str, list]:
     """Per-entry FF labels of a typed parmed structure, in derived order."""
     atoms = [int(a) for a in atoms]
@@ -933,7 +967,7 @@ def _parmed_bonded_types(typed, inference, derived, atoms) -> dict[str, list]:
     for kind, terms in term_lists.items():
         label_by_key: dict = {}
         for term in terms:
-            indices = [int(a.idx) for a in term.atoms]
+            indices = [int(a.idx) for a in _term_atoms(term)]
             key = topology.canonical_key(kind, [atoms[i] for i in indices])
             label_by_key[key] = _parmed_term_label(term)
         rep_entries = representative_bonded_entries(inference, derived, kind, atoms)
@@ -971,15 +1005,19 @@ def _lammps_data_text_from_parmed(struct) -> str:
 def _backend_foyer(
     structure, atoms, inference, ff_spec: str = "oplsaa"
 ) -> ForceFieldResult:
-    """Any OpenMM-XML force field via Foyer (lazy import; ``[typing]`` extra).
+    """SMARTS-based OpenMM-XML force field via Foyer (lazy import; ``[typing]`` extra).
 
-    ``ff_spec`` is a builtin foyer name (``oplsaa``) or a path to an OpenMM XML
-    force-field file (e.g. amber14/ff14SB, charmm36, dreiding, uff from the openmm
-    data dir). The representative molecule is built as a parmed Structure carrying
-    the bonds plus the derived angles/dihedrals/impropers, so Foyer types every
-    bonded term. The typed structure is exported to a LAMMPS data file and the
-    ``* Coeffs`` sections are extracted into the coeff file (best effort, lazy);
-    the serialized force field remains the provenance attribute.
+    ``ff_spec`` is a builtin foyer name (``oplsaa``) or an OpenMM XML file (plain
+    path, 'openmm-data:<rel>', 'ommff:<rel>'; comma-separated lists allowed) that
+    defines SMARTS atom types (``def``/``smirks``) — e.g. oplsaa. Template-based XMLs
+    (amber/charmm/lipid) parse to zero SMARTS definitions in Foyer and are served
+    by the OpenMM-direct backend (:func:`_backend_openmm`) instead. The
+    representative molecule is built as a parmed Structure carrying the bonds plus
+    the derived angles/dihedrals/impropers, so Foyer types every bonded term. The
+    typed structure is exported to a LAMMPS data file and the ``* Coeffs``
+    sections are extracted into the coeff file (best effort, lazy; parmed 4.x
+    ships no LAMMPS writer, so this may stay empty); the serialized force field
+    remains the provenance attribute.
     """
     try:
         import foyer  # noqa: F401  (import check; the object comes from the cached loader)
@@ -1000,7 +1038,11 @@ def _backend_foyer(
             f"(atoms {[int(a) for a in atoms]}): {exc}; try the 'smirnoff' force field instead"
         ) from exc
     labels = [
-        None if getattr(atom, "type", None) is None else str(atom.type.name)
+        # parmed 4.x stores atom.type as a plain str; foyer <=0.7 set an AtomType
+        # object — accept both
+        None
+        if getattr(atom, "type", None) is None
+        else str(getattr(atom.type, "name", atom.type))
         for atom in typed.atoms
     ]
     charges = np.asarray(
@@ -1023,6 +1065,17 @@ def _backend_foyer(
         coeff_file=coeff_file,
         bonded_types=bonded_types,
     )
+
+
+def _match_parameter(match):
+    """ParameterType behind a ``find_matches()`` entry (openff-toolkit >= 0.19 wraps it
+    in a ``_Match`` object exposing ``parameter_type``; older versions return the
+    ParameterType directly)."""
+    for attr in ("parameter_type", "parameter"):
+        value = getattr(match, attr, None)
+        if value is not None:
+            return value
+    return match
 
 
 _BOND_ORDER_TO_RDKIT = {1.0: "SINGLE", 2.0: "DOUBLE", 3.0: "TRIPLE"}
@@ -1074,12 +1127,22 @@ def _backend_openff_smirnoff(
     # per-atom vdW SMIRKS label; atoms covered by no match stay None (untyped)
     label_by_atom: dict[int, str] = {}
     vdw_handler = force_field.get_parameter_handler("vdW")
-    for indices, parameter in vdw_handler.find_matches(openff_topology).items():
+    for indices, match in vdw_handler.find_matches(openff_topology).items():
         for i in indices:
-            label_by_atom[int(i)] = parameter.smirks
+            label_by_atom[int(i)] = _match_parameter(match).smirks
     labels = [label_by_atom.get(i) for i in range(molecule.n_atoms)]
 
-    system = force_field.create_openmm_system(openff_topology)
+    try:
+        system = force_field.create_openmm_system(openff_topology)
+    except Exception as exc:
+        raise TypingError(
+            f"force field {ff_name!r} (smirnoff) could not build the OpenMM system for the "
+            f"representative molecule (atoms {[int(a) for a in atoms]}): {exc}; SMIRNOFF "
+            "assigns partial charges via am1bcc, which needs AmberTools (antechamber) on "
+            "PATH — install it (`conda install -c conda-forge ambertools`) or use a "
+            "charge-in-file force field ('opls-aa', 'amber19', 'charmm36', ...) or "
+            "'gaff2-bcc' instead"
+        ) from exc
     charges = np.zeros(molecule.n_atoms, dtype=np.float64)
     for force in system.getForces():
         if force.__class__.__name__ == "NonbondedForce":
@@ -1103,9 +1166,9 @@ def _backend_openff_smirnoff(
         with contextlib.suppress(Exception):
             handler = force_field.get_parameter_handler(handler_name)
             matches = handler.find_matches(openff_topology)
-        for indices, parameter in matches.items():
+        for indices, match in matches.items():
             key = topology.canonical_key(kind, [atoms[int(i)] for i in indices])
-            label_by_key[key] = str(parameter.smirks)
+            label_by_key[key] = str(_match_parameter(match).smirks)
         rep_entries = representative_bonded_entries(inference, derived, kind, atoms)
         bonded_types[kind] = [
             label_by_key.get(topology.canonical_key(kind, entry))
@@ -1172,7 +1235,7 @@ def _backend_gaff_bcc(
     structure,
     atoms,
     inference,
-    gaff_version: str = "gaff-2.4.xml",
+    gaff_version: str = "gaff2",
     charge_method: str = "bcc",
 ) -> ForceFieldResult:
     """GAFF2 WITH per-molecule charges via AmberTools (lazy; needs ``antechamber`` and
@@ -1181,7 +1244,8 @@ def _backend_gaff_bcc(
     Pipeline: RDKit molecule from the bonds array (3D coords from the unwrapped
     representative) -> PDB -> ``antechamber -at gaff2 -c <charge_method>`` -> mol2 with
     GAFF types + AM1-BCC/RESP charges -> ``parmchk2`` -> frcmod -> parmed LAMMPS export ->
-    coeff sections. Unlike the bare-XML ``gaff`` aliases, this yields real charges.
+    coeff sections. This is the canonical GAFF charge model (AmberTools is what GAFF was
+    parameterized with), hence preferred over the OpenFF route for GAFF.
     """
     import shutil
     import subprocess
@@ -1191,9 +1255,10 @@ def _backend_gaff_bcc(
     parmchk2 = shutil.which("parmchk2")
     if not antechamber or not parmchk2:
         raise TypingError(
-            f"force field 'gaff-bcc' requires AmberTools on PATH (antechamber, parmchk2); "
-            "install via `conda install -c conda-forge ambertools`. For charge-free GAFF "
-            "use the 'gaff'/'gaff2' aliases (bare XML, q=0) instead."
+            "force field 'gaff2-bcc'/'gaff2-resp' requires AmberTools on PATH "
+            "(antechamber, parmchk2); install via `conda install -c conda-forge "
+            "ambertools`. For a charge-in-file force field that needs no AmberTools "
+            "use 'opls-aa', 'charmm36', 'amber19', ... instead."
         )
     from rdkit import Chem
 
@@ -1283,36 +1348,84 @@ def _backend_gaff_bcc(
         )
 
 
-def _backend_trappe(structure, atoms, inference) -> ForceFieldResult:
-    """TraPPE united-atom typing: label = element + bond count, q = 0 (no extra deps).
+def _backend_openmm(structure, atoms, inference, ff_spec: str) -> ForceFieldResult:
+    """Template-based OpenMM XML force fields typed DIRECTLY with ``openmm.app.ForceField``
+    (lazy import; ``[typing]`` extra). No Foyer, no AmberTools: the XML files carry the
+    charges.
 
-    .. note::
-        TraPPE ships no engine LAMMPS export here, so this backend emits no
-        coeff file (``coeff_file`` stays empty) and the potential node content
-        remains the generated comment header -- the shipped-parameter table
-        is a known gap, documented in the topics docs. The label scheme
-        (element + bond count, e.g. ``'C3'`` = CH3) is unchanged.
+    ``ff_spec`` is a comma-separated list of XML files given as ``openmm-data:<rel>``
+    (openmm's app-data dir: amber14/amber19 proteins, charmm36(+2024), water models),
+    ``ommff:<rel>`` (the openmmforcefields package: lipids, GAFF, ...) or plain paths
+    (see :func:`_resolve_ff_files`). The representative molecule is built as a parmed
+    Structure (bonds + derived angles/dihedrals/impropers); openmm matches residue
+    templates by graph, so atom/residue names are not required (CGenFF's ``UNK``
+    template in ``charmm36`` matches arbitrary small molecules by graph alone).
+
+    Per-atom labels are the matched template atom-type names and charges come from the
+    typed structure (via ``parmed.openmm.load_topology`` on the created System). The
+    coeff file stays empty: parmed 4.x ships no LAMMPS writer, so coeff extraction is
+    best-effort and currently unavailable for this backend (the XML files are kept as
+    the potential node content / provenance instead).
     """
-    atoms = [int(a) for a in atoms]
-    member = set(atoms)
-    degree = dict.fromkeys(atoms, 0)
-    for i, j in inference.bonds:
-        i, j = int(i), int(j)
-        if i in member and j in member:
-            degree[i] += 1
-            degree[j] += 1
-    labels = [f"{_element(structure, a)}{degree[a]}" for a in atoms]  # e.g. 'C3' = CH3
-    charges = np.zeros(len(atoms), dtype=np.float64)  # united-atom TraPPE: q = 0
-    lines = [
-        "# TraPPE united-atom parameters generated by aiida_lammps.typing",
-        "# type label = element + number of bonds (united atom); all charges are 0",
-        *[f"# {label}" for label in sorted(set(labels))],
+    try:
+        from openmm import app
+        import parmed.openmm
+    except ImportError as exc:
+        raise TypingError(
+            f"force field {ff_spec!r} (openmm) requires the optional 'openmm' and 'parmed' "
+            "packages; install the typing extra (`pip install 'aiida-lammps[typing]'`) into "
+            "the Python environment of the profile running this calcfunction (the daemon "
+            "profile for daemon workers)"
+        ) from exc
+    parmed_molecule, derived = _representative_parmed(structure, atoms, inference)
+    force_field = _load_openmm_force_field(ff_spec)
+    # water models with virtual sites (tip4pew, tip5p, opc, ...) need the extra
+    # particles added to the topology before matching
+    topology_in = parmed_molecule.topology
+    with contextlib.suppress(Exception):
+        from openmm import unit
+
+        positions_nm = (
+            np.asarray(parmed_molecule.coordinates, dtype=np.float64) / 10.0
+        ) * unit.nanometer
+        modeller = app.Modeller(topology_in, positions_nm)
+        modeller.addExtraParticles(force_field)
+        topology_in = modeller.topology
+    try:
+        system = force_field.createSystem(topology_in, ignoreExternalBonds=True)
+    except Exception as exc:
+        raise TypingError(
+            f"force field {ff_spec!r} (openmm) could not type the representative molecule "
+            f"(atoms {[int(a) for a in atoms]}): {exc}; the template-based force fields "
+            "match whole residues by graph — single small molecules are covered via "
+            "charmm36's CGenFF UNK, proteins/lipids/water via amber*/lipid*/water files; "
+            "try 'smirnoff', 'opls-aa' or 'gaff2-bcc' for general organic molecules"
+        ) from exc
+    typed = parmed.openmm.load_topology(topology_in, system)
+    # virtual sites are appended after the real atoms: keep only the real ones
+    n_real = len(parmed_molecule.atoms)
+    labels = [
+        None if atom.atom_type is None else str(atom.atom_type.name)
+        for atom in typed.atoms[:n_real]
     ]
+    charges = np.asarray(
+        [float(getattr(atom, "charge", 0.0) or 0.0) for atom in typed.atoms[:n_real]],
+        dtype=np.float64,
+    )
+    bonded_types = _parmed_bonded_types(typed, inference, derived, atoms)
+    # provenance: the concatenated XML files the ForceField was built from
+    potential_file = b"\n".join(
+        open(path, "rb").read()
+        for path in _resolve_ff_files(ff_spec)
+        if not path.startswith(("http://", "https://"))
+    )
     return ForceFieldResult(
         np.asarray(labels, dtype=object),
         charges,
-        ("\n".join(lines) + "\n").encode(),
-        "lj/cut",
+        potential_file,
+        "",  # pair style falls back to _default_pair_style(ff_name)
+        coeff_file=b"",
+        bonded_types=bonded_types,
     )
 
 
@@ -1330,6 +1443,13 @@ def _make_foyer_backend(ff_spec: str) -> ForceFieldBackend:
     return backend
 
 
+def _make_openmm_backend(ff_spec: str) -> ForceFieldBackend:
+    def backend(structure, atoms, inference):
+        return _backend_openmm(structure, atoms, inference, ff_spec=ff_spec)
+
+    return backend
+
+
 def _make_gaff_bcc_backend(gaff_version: str, charge_method: str) -> ForceFieldBackend:
     def backend(structure, atoms, inference):
         return _backend_gaff_bcc(
@@ -1343,70 +1463,76 @@ def _make_gaff_bcc_backend(gaff_version: str, charge_method: str) -> ForceFieldB
     return backend
 
 
-def _make_espaloma_backend(model: str) -> ForceFieldBackend:
-    def backend(structure, atoms, inference):
-        try:
-            import espaloma as esp  # noqa: F401
-            from openff.interchange import Interchange  # noqa: F401
-            from openff.toolkit import Molecule  # noqa: F401
-        except ImportError as exc:
-            raise TypingError(
-                f"force field 'espaloma:{model}' requires the optional 'espaloma' package "
-                "(`pip install openff-esp`); it is best-effort — for full control register a "
-                "custom backend with register_force_field('espaloma', ...)"
-            ) from exc
-        raise TypingError(
-            f"force field 'espaloma:{model}': build an Interchange from the espaloma graph and "
-            "register it via register_force_field (see docs/source/topics/system_presets.md); "
-            "the bundled smirnoff/foyer backends cover Sage/Parsley/OPLS-AA/AMBER/CHARMM/UFF"
-        )
-
-    return backend
-
-
 # --- bundled force-field registry -------------------------------------------------
-# Names resolve to backend factories; the parameter files themselves are parsed lazily
-# on first use (see _load_openff_force_field / _load_foyer_force_field) and cached
-# in-process. Versioned offxml names depend on the installed openff-forcefields package;
-# 'openmm-data:' specs depend on the installed openmm package. Using a name whose files
-# are absent raises a clear error at typing time.
+# STATIC registry: every supported force field is registered under a fixed name —
+# there is no free-form 'prefix:<spec>' syntax (use register_force_field for custom
+# ones). Names resolve to backend factories; the parameter files themselves are parsed
+# lazily on first use (see _load_openff_force_field / _load_foyer_force_field /
+# _load_openmm_force_field) and cached in-process. Versioned offxml names depend on the
+# installed openff-forcefields package; 'openmm-data:'/'ommff:' specs on the installed
+# openmm / openmmforcefields packages. Using a name whose files are absent raises a
+# clear error at typing time.
+
+# OPLS-AA via Foyer (SMARTS-based OpenMM XML) — the default force field.
 register_force_field("opls-aa", _make_foyer_backend("oplsaa"))
 register_force_field("oplsaa", _make_foyer_backend("oplsaa"))
+
+# SMIRNOFF offxml via the OpenFF toolkit. 'smirnoff'/'sage' = latest stable Sage-line
+# offxml, 'parsley' = openff-1.5.1; versioned 'openff-<v>' names for the others.
 register_force_field("smirnoff", _make_openff_backend(DEFAULT_OPENFF_FORCE_FIELD))
-register_force_field("sage", _make_openff_backend("openff-2.2.1"))
-for _v in ("2.2.1", "2.2.0", "2.1.0", "2.0.0"):
-    register_force_field(f"smirnoff-{_v}", _make_openff_backend(f"openff-{_v}"))
+register_force_field("sage", _make_openff_backend(DEFAULT_OPENFF_FORCE_FIELD))
+for _v in ("2.3.0", "2.2.1", "2.2.0", "2.1.0", "2.0.0"):
     register_force_field(f"openff-{_v}", _make_openff_backend(f"openff-{_v}"))
 register_force_field("parsley", _make_openff_backend("openff-1.5.1"))
-for _v in ("1.5.1", "1.4.0"):
-    register_force_field(f"smirnoff-{_v}", _make_openff_backend(f"openff-{_v}"))
+register_force_field("openff-1.5.1", _make_openff_backend("openff-1.5.1"))
+
+# Template-based OpenMM XMLs typed DIRECTLY with openmm.app.ForceField (charges are
+# in the XML files; no AmberTools). Proteins, nucleic acids and small molecules
+# (charmm36 bundles CGenFF's UNK, which matches arbitrary small molecules by graph),
+# lipids, and standalone water models.
+register_force_field(
+    "amber19",
+    _make_openmm_backend(
+        "openmm-data:amber19/protein.ff19SB.xml,openmm-data:amber19/tip3p.xml"
+    ),
+)
 register_force_field(
     "amber14",
-    _make_foyer_backend(
+    _make_openmm_backend(
         "openmm-data:amber14/protein.ff14SB.xml,openmm-data:amber14/tip3p.xml"
     ),
 )
-# uff/dreiding ARE registered: q=0 is the honest, intended result for the nonpolar /
-# organometallic systems they cover (pair style lj/cut, atom_style molecular presets).
-# Bare GAFF XML is NOT registered (GAFF implies charges; use the gaff-bcc family instead);
-# it stays reachable explicitly via foyer:ommff:gaff-2.4.xml.
-register_force_field("uff", _make_foyer_backend("openmm-data:uff.xml"))
-register_force_field("dreiding", _make_foyer_backend("openmm-data:dreiding.xml"))
-register_force_field("charmm36", _make_foyer_backend("openmm-data:charmm36.xml"))
-register_force_field("charmm36m", _make_foyer_backend("openmm-data:charmm36m.xml"))
-register_force_field("amber03", _make_foyer_backend("openmm-data:amber03.xml"))
-register_force_field("amber10", _make_foyer_backend("openmm-data:amber10.xml"))
-register_force_field("amber99sb", _make_foyer_backend("openmm-data:amber99sb.xml"))
 register_force_field(
-    "amber99sbildn", _make_foyer_backend("openmm-data:amber99sbildn.xml")
+    "charmm36",
+    _make_openmm_backend("openmm-data:charmm36.xml,openmm-data:charmm36/water.xml"),
 )
+register_force_field(
+    "charmm36-2024",
+    _make_openmm_backend(
+        "openmm-data:charmm36_2024.xml,openmm-data:charmm36_2024/water.xml"
+    ),
+)
+register_force_field(
+    "lipid21",
+    _make_openmm_backend("ommff:amber/lipid21.xml,openmm-data:amber19/tip3p.xml"),
+)
+register_force_field(
+    "lipid17",
+    _make_openmm_backend("ommff:amber/lipid17.xml,openmm-data:amber14/tip3p.xml"),
+)
+# standalone 3-point water models (4/5-point models like tip4pew/tip5p/opc are NOT
+# registered: their charge sits on a virtual site, which plain LAMMPS pair styles
+# cannot represent)
+for _w in ("tip3p", "spce"):
+    register_force_field(_w, _make_openmm_backend(f"openmm-data:{_w}.xml"))
 # NOTE: amoeba2013/eef1/absinth in openmm's data dir are polarizable or implicit-solvent
-# FFs with no plain-LJ LAMMPS equivalent — deliberately NOT registered.
-register_force_field("smirnoff99frosst", _make_openff_backend("smirnoff99Frosst"))
-# GAFF2 with real charges via AmberTools; the bare openmmforcefields XML (q=0) is NOT
-# registered — see the note above.
-register_force_field("gaff-bcc", _make_gaff_bcc_backend("gaff-2.4.xml", "bcc"))
-register_force_field("gaff2-bcc", _make_gaff_bcc_backend("gaff-2.4.xml", "bcc"))
-register_force_field("gaff2-resp", _make_gaff_bcc_backend("gaff-2.4.xml", "resp"))
-register_force_field("trappe", _backend_trappe)
-register_force_field("espaloma", _make_espaloma_backend("latest"))
+# FFs with no plain-LJ LAMMPS equivalent — deliberately NOT registered. Legacy AMBER
+# (amber03/10/99sb/99sbildn) and UFF/Dreiding are NOT registered: superseded by
+# ff19SB/ff14SB, and their XMLs no longer ship with openmm 8.x.
+
+# GAFF2 with real charges via AmberTools antechamber (the canonical GAFF charge model —
+# more reliable for GAFF than the OpenFF route, which itself needs AmberTools for
+# am1bcc). The bare openmmforcefields GAFF XMLs carry no templates and are NOT
+# registered.
+register_force_field("gaff2-bcc", _make_gaff_bcc_backend("gaff2", "bcc"))
+register_force_field("gaff2-resp", _make_gaff_bcc_backend("gaff2", "resp"))

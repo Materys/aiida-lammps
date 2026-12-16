@@ -85,32 +85,37 @@ potential = result["potential"] # LammpsPotentialData carrying the force-field f
 ```
 
 - inputs: a `StructureData` with a `bonds` array (required) and a `force_field` name (default
-  `"opls-aa"`). Bundled registry: `"opls-aa"`/`"oplsaa"` (Foyer OPLS-AA), `"smirnoff"`/`"sage"`/
-  `"smirnoff-2.2.1"`, `"2.2.0"`, `"2.1.0"`, `"2.0.0"` and `"openff-<version>"` (OpenFF Sage),
-  `"parsley"`/`"smirnoff-1.5.1"`/`"1.4.0"` (OpenFF Parsley), `"uff"`, `"dreiding"`, `"amber14"`,
-  `"charmm36"`/`"charmm36m"`, `"amber03"`/`"amber10"`/`"amber14"`/`"amber99sb"`/`"amber99sbildn"`,
-  `"uff"`, `"dreiding"` (OpenMM XML via Foyer — charge-free by design, q=0, `lj/cut`, intended
-  for nonpolar/organometallic systems, pair with `atom_style molecular` presets),
-  `"smirnoff99frosst"`, `"gaff-bcc"`/`"gaff2-bcc"`/`"gaff2-resp"`
-  (GAFF2 WITH charges via AmberTools `antechamber`+`parmchk2`, conda package),
-  `"trappe"` (united-atom, q=0 by design), `"espaloma"` (ML, via `openff-esp`).
-  Bare GAFF XML is NOT registered (GAFF implies charges — use `gaff-bcc`/`gaff2-resp`);
-  it stays reachable explicitly via `foyer:ommff:gaff-2.4.xml`. amoeba2013/eef1/absinth are
-  polarizable or implicit-solvent and not supported. Versioned offxml names depend on the installed `openff-forcefields` package;
-  `uff`/`dreiding`/`amber14`/`charmm36` on the installed `openmm` package. Dynamic families (parameter files loaded lazily, only when used):
-  `"smirnoff:<offxml-name>"` / `"openff:<offxml-name>"` for ANY offxml shipped by
-  `openff-forcefields` (Sage `openff-2.x`, Parsley `openff-1.x`, smirnoff99Frosst, ... — list
-  them at runtime with `openff.toolkit...get_available_force_fields()`; default
-  `openff-2.1.0`). OpenFF loads only offxml; OpenMM XML is NOT convertible to offxml, it goes
-  through the foyer route instead,
-  `"foyer:<builtin-or-xml-path>"` for any OpenMM XML force field (foyer builtins such as
-  `oplsaa`, `openmm-data:<rel>` for the openmm app-data dir (amber14, charmm36, dreiding,
-  uff), `ommff:<xml>` for the openmmforcefields package (gaff-2.x), or a plain path), and
-  `"espaloma:<model>"` (best effort, via `openff-esp`; register a custom backend with
-  `register_force_field` for full control). Registered names are charge-bearing (`lj/cut/coul/long` or `lj/charmm/coul/long`, pair with
-  `atom_style full`) except `trappe` (united-atom, q=0 by design) and `uff`/`dreiding`
-  (charge-free by design for nonpolar scope, `lj/cut`). Check each parameter file's license
-  before redistributing it.
+  `"opls-aa"`). The bundled registry is **static** — every supported force field has a fixed
+  registered name; there is no free-form `prefix:<spec>` syntax (custom force fields go through
+  `register_force_field(name, backend)`). Bundled names, by engine family (all engines and
+  parameter files are imported/parsed lazily on first use of a name):
+  - **OpenFF SMIRNOFF** (openff-toolkit; offxml files shipped by `openff-forcefields`):
+    `"smirnoff"`/`"sage"` (default = latest stable Sage-line offxml, `openff-2.3.0`),
+    `"openff-2.3.0"`/`"2.2.1"`/`"2.2.0"`/`"2.1.0"`/`"2.0.0"`, `"parsley"`/`"openff-1.5.1"`.
+    SMIRNOFF charges are assigned via am1bcc — openff-toolkit >= 0.19 does this natively
+    (openff-amber-ff-ports); older toolkits need AmberTools (`antechamber`) on PATH.
+  - **Foyer** (SMARTS-based OpenMM XML): `"opls-aa"`/`"oplsaa"`.
+  - **OpenMM-direct** (template-based XML typed with `openmm.app.ForceField` directly —
+    charges are in the XML files, no AmberTools; openmm matches residue templates by
+    graph, so atom/residue names are not required): `"amber19"` (ff19SB+tip3p),
+    `"amber14"` (ff14SB+tip3p), `"charmm36"` (protein+NA+CGenFF+lipid+water — CGenFF's
+    `UNK` template matches arbitrary small molecules by graph), `"charmm36-2024"`,
+    `"lipid21"`, `"lipid17"`, and the standalone 3-point water models `"tip3p"`, `"spce"`
+    (4/5-point models like tip4pew/tip5p/opc are NOT registered — their charge sits on a
+    virtual site, which plain LAMMPS pair styles cannot represent). Parameter files come
+    from the installed `openmm` app-data dir and
+    the `openmmforcefields` package (lipids).
+  - **AmberTools**: `"gaff2-bcc"`/`"gaff2-resp"` — GAFF2 WITH real charges via
+    `antechamber`+`parmchk2` (conda package). This is the canonical GAFF charge model (more
+    reliable for GAFF than the OpenFF route, which itself needs AmberTools for am1bcc);
+    the bare openmmforcefields GAFF XMLs carry no templates and are NOT registered.
+  Deliberately NOT registered: legacy AMBER (`amber03`/`amber10`/`amber99sb`/
+  `amber99sbildn` — superseded by ff14SB/ff19SB), `uff`/`dreiding`/`charmm36m` (their XMLs
+  no longer ship with openmm 8.x), polarizable/implicit-solvent
+  `amoeba2013`/`eef1`/`absinth`, and bare charge-free GAFF XML. All registered names are
+  charge-bearing (`lj/cut/coul/long`, or `lj/charmm/coul/long` for the CHARMM family —
+  pair with `atom_style full`). Check each parameter file's license before redistributing
+  it.
 - **grouped typing**: molecules are inferred from `bonds` and bucketed by topological similarity
   (Weisfeiler-Lehman signature + explicit isomorphism check), and the force field runs **once per
   category** on the category representative; per-atom results are back-mapped to all members through
@@ -143,10 +148,11 @@ file is simply left empty; a `TypingError` is raised only when typing itself is 
 ## The `[typing]` extra and the daemon profile
 
 The force-field backends import their engines **lazily**, so `aiida-lammps` itself has no hard
-dependency on them; they belong to the optional **typing** extra (Foyer + OpenMM + parmed for
-`opls-aa`/`foyer:*`; openff-toolkit + openff-forcefields + openff-interchange + RDKit for
-`smirnoff:*`; nothing extra for `trappe`). Force-field parameter files are parsed lazily on
-first use of each name (cached in-process afterwards), never at import:
+dependency on them; they belong to the optional **typing** extra (Foyer + parmed for
+`opls-aa`; OpenMM + parmed for `amber19`/`charmm36`/lipids/water models; openff-toolkit +
+openff-forcefields + openff-interchange + RDKit for `smirnoff`/`openff-*`; AmberTools
+`antechamber`+`parmchk2` on PATH for `gaff2-bcc`/`gaff2-resp`). Force-field parameter files
+are parsed lazily on first use of each name (cached in-process afterwards), never at import:
 
 ```bash
 pip install 'aiida-lammps[typing]'   # or install foyer / openff-toolkit / openff-interchange / rdkit directly
@@ -165,7 +171,7 @@ package is missing. For profiles without the extra, the alternative is to run ty
 | `atomic` | optional (ignored by the writer — no topology sections for `atom_style atomic`) | any LAMMPS-offered single-file potential, or inline `pair_coeff` |
 | `mlip` | optional (ignored) | MLIP model file only (`is_mlip` + `allow_unsafe_potentials` + passing potcheck scan) |
 | `reactive` | optional (ignored — `atom_style charge` has no topology) | ReaxFF: control file (`potential_control`) + ffield (`potential`), two files |
-| `forcefield` | **required** | classical force field with built-in charges (OPLS-AA / SMIRNOFF / TraPPE), e.g. produced by `lammps.typing`; MLIP rejected |
+| `forcefield` | **required** | classical force field with built-in charges (OPLS-AA / SMIRNOFF / AMBER / CHARMM / GAFF2-bcc / water models), e.g. produced by `lammps.typing`; MLIP rejected |
 | `rigid/CG` | **required** (molecule inference) | any pair potential (LAMMPS-offered OK), plus the `constraints` field |
 | `hybrid` | required (per-region assignment) | per-region potentials — **deferred, not implemented** |
 
@@ -197,13 +203,12 @@ Per-preset notes:
   the `forcefield` preset), but per-region molecule assignment and per-region potentials are not
   implemented.
 - **Coeff extraction status**: coeff files are extracted from the engine's LAMMPS export for
-  `smirnoff` (openff-interchange) and `opls-aa` (parmed) when those packages are installed; extraction
-  failures never fail typing (the serialized FF stays on the node as provenance). Bonded type ids are
-  1-based and match the coeff-section type columns for backends that emit the coeff file from the same
-  labels.
-- **TraPPE shipped-params gap**: the bundled `trappe` backend keeps its label scheme (element + bond
-  count, q = 0) but ships no parameter table, so it emits no real coeff file yet — its potential node
-  remains a comment header until TraPPE's shipped parameters are wired in.
+  `smirnoff` (openff-interchange `Interchange.to_lammps`) when openff-interchange is installed.
+  The OpenMM-XML backends (`opls-aa`, `amber19`, `charmm36`, ...) currently emit no coeff file:
+  parmed 4.x ships no LAMMPS data writer anymore, so their potential node carries the XML files
+  as content/provenance instead. Extraction failures never fail typing (the serialized FF stays
+  on the node as provenance). Bonded type ids are 1-based and match the coeff-section type columns
+  for backends that emit the coeff file from the same labels.
 - Bonds are never perceived from coordinates; supply the `bonds` array yourself.
 - A bare `CalcJob` cannot run the typing calcfunction (a calculation cannot launch processes) — use the
   base workchain, or run `lammps.typing` separately.
