@@ -435,10 +435,12 @@ def test_atom_style_same_value_injection_skipped(aiida_profile, lammps_code):
 
 
 def test_user_fix_command_conflicts_with_injection(aiida_profile, lammps_code):
-    """A user 'fix' with different args conflicts with the injected fix rigid."""
+    """A user 'fix' redefining the SAME fix ID (aiida_rigid) with different args
+    still conflicts with the injected fix rigid. (Fixes with a different ID are
+    allowed to coexist -- see the augment_commands tests below.)"""
     commands = [
         *RIGID_COMMANDS[:-1],
-        _cmd("fix", "1", "all", "nve"),
+        _cmd("fix", "aiida_rigid", "all", "rigid", "small"),
         _cmd("run", "20"),
     ]
     with pytest.raises(ValueError, match="conflict"):
@@ -449,6 +451,52 @@ def test_user_fix_command_conflicts_with_injection(aiida_profile, lammps_code):
             commands,
             system=RIGID_SYSTEM,
         )
+
+
+def test_augment_commands_allows_thermostat_fix_alongside_rigid():
+    """LAMMPS allows several fixes with distinct IDs: a user thermostat fix
+    (e.g. 'fix aiida_md all nvt ...') coexists with the injected
+    'fix aiida_rigid all rigid molecule' instead of conflicting."""
+    preset = get_preset("rigid/CG")
+    commands = [
+        *RIGID_COMMANDS,
+        _cmd("fix", "aiida_md", "all", "nvt", "temp", "300", "300", "0.1"),
+        _cmd("run", "20"),
+    ]
+    augmented = augment_commands(commands, preset, {"system_constraints": ["all"]})
+    fix_entries = [e for e in augmented if e["command"] == "fix"]
+    assert {"command": "fix", "args": ["aiida_rigid", "all", "rigid", "molecule"]} in fix_entries
+    assert {
+        "command": "fix",
+        "args": ["aiida_md", "all", "nvt", "temp", "300", "300", "0.1"],
+    } in fix_entries
+    # both fixes pass the schema/denylist pipeline
+    validated = validate_command_list(augmented, SCHEMA)
+    assert [e for e in validated if e["command"] == "fix"] == fix_entries
+
+
+def test_augment_commands_same_fix_id_different_args_conflicts():
+    """Same fix ID with different args is still a conflict."""
+    preset = get_preset("rigid/CG")
+    commands = [
+        *RIGID_COMMANDS,
+        _cmd("fix", "aiida_rigid", "all", "rigid", "small"),
+    ]
+    with pytest.raises(InputValidationError, match="conflict"):
+        augment_commands(commands, preset, {"system_constraints": ["all"]})
+
+
+def test_augment_commands_identical_fix_injection_skipped():
+    """A user fix identical to the injection suppresses the duplicate."""
+    preset = get_preset("rigid/CG")
+    commands = [
+        *RIGID_COMMANDS,
+        _cmd("fix", "aiida_rigid", "all", "rigid", "molecule"),
+    ]
+    augmented = augment_commands(commands, preset, {"system_constraints": ["all"]})
+    assert [e for e in augmented if e["command"] == "fix"] == [
+        {"command": "fix", "args": ["aiida_rigid", "all", "rigid", "molecule"]}
+    ]
 
 
 def test_constraints_omitted_defaults_to_all(aiida_profile, lammps_code):
