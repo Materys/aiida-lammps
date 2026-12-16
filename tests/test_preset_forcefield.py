@@ -80,13 +80,16 @@ FF_COMMANDS = [
 
 FF_SYSTEM = {"preset": "forcefield"}
 
-# Golden input.in: the injected atom_style lands in the setup prefix (before
-# the auto-inserted read_data); the remaining injections follow read_data in
-# preset order, then the user's pair commands and the default dump before run.
+# Golden input.in: the injected atom_style and labelmap land in the setup
+# prefix (before the auto-inserted read_data; the labelmap id/label pairs come
+# from the kinds' 'lammps_type' properties with ids in the potential's species
+# order, C=1 H=2); the remaining injections follow read_data in preset order,
+# then the user's pair commands and the default dump before run.
 EXPECTED_INPUT_IN = (
     "units real\n"
     "boundary p p p\n"
     "atom_style full\n"
+    "labelmap atom 1 CT 2 HC\n"
     "read_data structure.dat\n"
     "special_bonds charmm\n"
     "pair_modify mix geometric\n"
@@ -140,7 +143,9 @@ EXPECTED_STRUCTURE_DAT = (
     "4 1 1 5\n"
 )
 
-FF_BYTES = b"# test CHARMM-style force field file for C H\n# (OPLS-AA-like LJ + charges)\n"
+FF_BYTES = (
+    b"# test CHARMM-style force field file for C H\n# (OPLS-AA-like LJ + charges)\n"
+)
 
 
 def _cmd(command, *args):
@@ -276,10 +281,12 @@ def test_forcefield_preset_registered():
     assert preset.field_defaults == {"special_bonds": "charmm"}
     assert [(i.command, i.args) for i in preset.command_injections] == [
         ("atom_style", ("full",)),
+        ("labelmap", ("atom", "{atom_type_labels}")),
         ("special_bonds", ("{system_special_bonds}",)),
         ("pair_modify", ("mix", "geometric")),
         ("kspace_style", ("pppm", "1.0e-4")),
     ]
+    assert preset.default_force_field == "opls-aa"
     # the dotted-path validate hook resolved to the bundled hook module
     assert preset.validate_hook is validate_forcefield
     assert get_preset("forcefield") == preset
@@ -290,8 +297,14 @@ def test_forcefield_preset_injected_commands_are_schema_valid():
     special_bonds <kw>, pair_modify mix geometric, kspace_style pppm 1.0e-4)
     all exist in the bundled schema with those args and pass validation."""
     schema = load_schema(default_schema_version())
+    # the bundled schema knows 'labelmap option args': option 'atom' followed by
+    # id/label pairs (min_args 1, free-form tail)
+    assert "labelmap" in schema["commands"]
+    assert schema["commands"]["labelmap"].get("min_args", 0) <= 1
+    assert schema["commands"]["labelmap"].get("enums", {}) == {}
     for command, arg0 in (
         ("atom_style", "full"),
+        ("labelmap", "atom"),
         ("special_bonds", "charmm"),
         ("special_bonds", "amber"),
         ("pair_modify", "mix"),
@@ -303,25 +316,31 @@ def test_forcefield_preset_injected_commands_are_schema_valid():
             "pair_modify",
             "special_bonds",
         )  # keyword positions below min_args are free-form
-    assert "geometric" is not None  # second pair_modify arg: free-form
     preset = get_preset("forcefield")
+    # second pair_modify arg ("geometric") is free-form, but the injection is real
+    assert ("pair_modify", ("mix", "geometric")) in [
+        (inj.command, tuple(inj.args)) for inj in preset.command_injections
+    ]
     ctx = {
         "structure_filename": "structure.dat",
         "potential_filename": "potential.dat",
         "control_filename": "potential_control.dat",
         "species": ["C", "H"],
+        "atom_type_labels": [[1, "CT"], [2, "HC"]],
         **field_default_context(preset, FF_SYSTEM),
     }
     augmented = augment_commands(FF_COMMANDS, preset, ctx)
     # ... and the augmented list passes the full command-list validation
     validated = validate_command_list(augmented, SCHEMA)
+    labelmap = next(e for e in validated if e["command"] == "labelmap")
+    assert labelmap["args"] == ["atom", "1", "CT", "2", "HC"]
     assert [e["command"] for e in validated][:6] == [
         "units",
         "boundary",
         "atom_style",
+        "labelmap",
         "special_bonds",
         "pair_modify",
-        "kspace_style",
     ]
     assert {"command": "kspace_style", "args": ["pppm", "1.0e-4"]} in validated
     assert {"command": "pair_modify", "args": ["mix", "geometric"]} in validated
@@ -332,7 +351,10 @@ def test_forcefield_preset_injected_commands_are_schema_valid():
 def test_resolve_system_special_bonds_optional_field():
     preset = resolve_system(FF_SYSTEM)
     assert preset.name == "forcefield"
-    assert resolve_system({"preset": "forcefield", "special_bonds": "amber"}).name == "forcefield"
+    assert (
+        resolve_system({"preset": "forcefield", "special_bonds": "amber"}).name
+        == "forcefield"
+    )
     with pytest.raises(InputValidationError, match="allowed fields"):
         resolve_system({"preset": "forcefield", "bogus": 1})
     try:
@@ -346,10 +368,14 @@ def test_resolve_system_special_bonds_optional_field():
 def test_field_default_context_special_bonds():
     preset = get_preset("forcefield")
     # omitted field -> default 'charmm' becomes the {system_special_bonds} key
-    assert field_default_context(preset, FF_SYSTEM) == {"system_special_bonds": "charmm"}
+    assert field_default_context(preset, FF_SYSTEM) == {
+        "system_special_bonds": "charmm"
+    }
     # explicit field wins -> no default key (the system field itself provides it)
     assert (
-        field_default_context(preset, {"preset": "forcefield", "special_bonds": "amber"})
+        field_default_context(
+            preset, {"preset": "forcefield", "special_bonds": "amber"}
+        )
         == {}
     )
 
@@ -360,12 +386,15 @@ def test_augment_commands_renders_special_bonds_default_and_override():
         "structure_filename": "structure.dat",
         "potential_filename": "potential.dat",
         "species": ["C", "H"],
+        "atom_type_labels": [[1, "CT"], [2, "HC"]],
     }
     # default: special_bonds charmm
     augmented = augment_commands(
         FF_COMMANDS, preset, {**base_ctx, **field_default_context(preset, FF_SYSTEM)}
     )
     assert {"command": "special_bonds", "args": ["charmm"]} in augmented
+    # the labelmap pairs flatten into separate args: 1 CT 2 HC
+    assert {"command": "labelmap", "args": ["atom", "1", "CT", "2", "HC"]} in augmented
     # override: special_bonds amber
     augmented = augment_commands(
         FF_COMMANDS,
@@ -393,11 +422,18 @@ def test_forcefield_golden_input_in(aiida_profile, lammps_code):
     input_in = _read(folder, "input.in")
     assert input_in == EXPECTED_INPUT_IN
     lines = input_in.splitlines()
-    # the injected atom_style precedes the auto-inserted read_data ...
+    # the injected atom_style and labelmap precede the auto-inserted read_data ...
     assert lines.index("atom_style full") < lines.index("read_data structure.dat")
+    assert lines.index("labelmap atom 1 CT 2 HC") < lines.index(
+        "read_data structure.dat"
+    )
     # ... and the remaining injections follow in preset order after read_data
-    assert lines.index("special_bonds charmm") < lines.index("pair_modify mix geometric")
-    assert lines.index("pair_modify mix geometric") < lines.index("kspace_style pppm 1.0e-4")
+    assert lines.index("special_bonds charmm") < lines.index(
+        "pair_modify mix geometric"
+    )
+    assert lines.index("pair_modify mix geometric") < lines.index(
+        "kspace_style pppm 1.0e-4"
+    )
     assert lines.index("kspace_style pppm 1.0e-4") < lines.index(
         "pair_style lj/charmm/coul/long 10.0"
     )
@@ -425,7 +461,13 @@ def test_forcefield_golden_structure_dat(aiida_profile, lammps_code):
     # id molecule type q x y z -- all five atoms in molecule 1 (one molecule)
     assert [line.split()[1] for line in atoms] == ["1"] * 5
     # q column from the charges array
-    assert [line.split()[3] for line in atoms] == ["-0.72", "0.18", "0.18", "0.18", "0.18"]
+    assert [line.split()[3] for line in atoms] == [
+        "-0.72",
+        "0.18",
+        "0.18",
+        "0.18",
+        "0.18",
+    ]
     # atom types follow the potential_symbol order: C = 1, H = 2
     assert [line.split()[2] for line in atoms] == ["1", "2", "2", "2", "2"]
     bonds = structure_dat.split("\nBonds\n\n")[1].splitlines()
@@ -471,7 +513,7 @@ def test_special_bonds_omitted_renders_default_charmm(aiida_profile, lammps_code
 
 def test_untyped_structure_rejected_at_instantiation(aiida_profile, lammps_code):
     """No 'typing' array -> error pointing at the 'lammps.typing' calcfunction."""
-    with pytest.raises(ValueError, match="lammps.typing") as excinfo:
+    with pytest.raises(ValueError, match=r"lammps\.typing") as excinfo:
         _make_process(
             lammps_code,
             _typed_structure(typed=False),
@@ -503,7 +545,7 @@ def test_untyped_structure_rejected_at_prepare_for_submission(
         potential=_potential_ff(),
     )
     monkeypatch.undo()  # restore the real registry: requires_typed is back on
-    with pytest.raises(InputValidationError, match="lammps.typing"):
+    with pytest.raises(InputValidationError, match=r"lammps\.typing"):
         _prepare(process)
 
 
@@ -581,7 +623,9 @@ def test_mlip_potential_rejected_by_validate_preset_inputs(potential_mlip):
             FF_SYSTEM,
             structure=structure,
             potential=potential_mlip,
-            commands=[{"command": "pair_style", "args": ["lj/charmm/coul/long", "10.0"]}],
+            commands=[
+                {"command": "pair_style", "args": ["lj/charmm/coul/long", "10.0"]}
+            ],
         )
     assert "forcefield" in str(excinfo.value)
 
@@ -591,7 +635,11 @@ def test_hook_rejects_mlip_and_non_ff_potentials_directly():
     structure = _typed_structure()
     # MLIP potential -> clear message
     msg = validate_forcefield(
-        preset, FF_SYSTEM, structure, _FakePotential(is_mlip=True, pair_style="mliap unified"), []
+        preset,
+        FF_SYSTEM,
+        structure,
+        _FakePotential(is_mlip=True, pair_style="mliap unified"),
+        [],
     )
     assert msg is not None and "MLIP" in msg and "forcefield" in msg
     # non-classic FF pair style (eam) -> rejected
@@ -607,18 +655,32 @@ def test_hook_rejects_mlip_and_non_ff_potentials_directly():
     # classic FF styles pass, with and without accelerator suffixes
     assert (
         validate_forcefield(
-            preset, FF_SYSTEM, structure, _FakePotential(pair_style="lj/charmm/coul/long"), []
+            preset,
+            FF_SYSTEM,
+            structure,
+            _FakePotential(pair_style="lj/charmm/coul/long"),
+            [],
         )
         is None
     )
     assert (
         validate_forcefield(
-            preset, FF_SYSTEM, structure, _FakePotential(pair_style="lj/cut/coul/long/omp"), []
+            preset,
+            FF_SYSTEM,
+            structure,
+            _FakePotential(pair_style="lj/cut/coul/long/omp"),
+            [],
         )
         is None
     )
     assert (
-        validate_forcefield(preset, FF_SYSTEM, structure, _FakePotential(pair_style="lj/class2/coul/long"), [])
+        validate_forcefield(
+            preset,
+            FF_SYSTEM,
+            structure,
+            _FakePotential(pair_style="lj/class2/coul/long"),
+            [],
+        )
         is None
     )
     # a typing-produced potential node (model_family 'forcefield') passes any style
@@ -644,19 +706,31 @@ def test_hook_checks_special_bonds_field_against_schema_enums():
     # charmm / amber (bundled-schema enums) are fine
     assert (
         validate_forcefield(
-            preset, {"preset": "forcefield", "special_bonds": "charmm"}, structure, potential, []
+            preset,
+            {"preset": "forcefield", "special_bonds": "charmm"},
+            structure,
+            potential,
+            [],
         )
         is None
     )
     assert (
         validate_forcefield(
-            preset, {"preset": "forcefield", "special_bonds": "amber"}, structure, potential, []
+            preset,
+            {"preset": "forcefield", "special_bonds": "amber"},
+            structure,
+            potential,
+            [],
         )
         is None
     )
     # a value outside the bundled schema's special_bonds keyword enums is rejected
     msg = validate_forcefield(
-        preset, {"preset": "forcefield", "special_bonds": "bogus"}, structure, potential, []
+        preset,
+        {"preset": "forcefield", "special_bonds": "bogus"},
+        structure,
+        potential,
+        [],
     )
     assert msg is not None and "special_bonds" in msg and "bogus" in msg
 
@@ -709,7 +783,7 @@ def test_non_ff_potential_rejected_at_instantiation(aiida_profile, lammps_code):
 
 def test_validate_preset_inputs_typed_and_bonds_checks():
     preset = get_preset("forcefield")
-    with pytest.raises(InputValidationError, match="lammps.typing"):
+    with pytest.raises(InputValidationError, match=r"lammps\.typing"):
         validate_preset_inputs(
             preset, FF_SYSTEM, structure=_typed_structure(typed=False)
         )

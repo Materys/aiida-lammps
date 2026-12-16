@@ -32,6 +32,8 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Any
 
+from aiida_lammps.validation.presets import style_matches
+
 # Pair-style rules of classical force fields usable with ``atom_style full``
 # (fixed partial charges in the data-file q column + a long-range Coulomb
 # kspace solver): the CHARMM / OPLS-AA / AMBER LJ+Coulomb combinations, the
@@ -57,13 +59,6 @@ _CLASSIC_FF_PAIR_STYLE_RULES = (
     "born",
     "morse",
 )
-
-
-def _style_matches(style: str, rules: tuple[str, ...]) -> bool:
-    """A pair style matches a rule on equality or as a ``rule/...`` prefix."""
-    return any(
-        style == rule or style.startswith(rule + "/") for rule in rules
-    )
 
 
 @lru_cache(maxsize=1)
@@ -158,7 +153,7 @@ def validate_forcefield(
         if (
             style is not None
             and model_family != "forcefield"
-            and not _style_matches(style, _CLASSIC_FF_PAIR_STYLE_RULES)
+            and not style_matches(style, _CLASSIC_FF_PAIR_STYLE_RULES)
         ):
             return (
                 f"system preset {preset.name!r} needs a classical force-field potential "

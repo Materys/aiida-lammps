@@ -1,19 +1,56 @@
 {
   "name": "reactive",
-  "description": "Reactive system run with ReaxFF (LAMMPS REAXFF package). Injects atom_style charge (q column written as 0.0 -- fix qeq/reaxff overwrites charges at runtime; atom_style charge has no topology, so no Bonds/Angles/... sections are emitted even when the structure carries a bonds array, and connectivity is optional/ignored), pair_style reaxff <control file> (the first pair_style reaxff arg is the control file 'cfile', doc/src/pair_reaxff.rst; base.py writes it as potential_control.dat when the potential_control input is given), an auto-generated pair_coeff * * <ffield> <species in ffield order> so the positional element mapping matches the atom-type numbering, and fix qeq/reaxff 1 0.0 10.0 1e-6 reaxff (modern style name registered in src/REAXFF/fix_qeq_reaxff.h; the params arg is required -- 'reaxff' pulls the QEq parameters from the pair_style reaxff ffield, see doc/src/fix_qeq_reaxff.rst). Requires a ReaxFF potential (pair_style reaxff) as the 'potential' input plus the control file as 'potential_control'; the validate hook (dotted path below) rejects MLIP potentials, non-ReaxFF potentials and a missing ffield. Control-file enforcement: base.py raises if potential_control is given without potential; for the reverse (potential given, no potential_control) the injected 'pair_style reaxff potential_control.dat' reference is the enforcement -- the file is only written when the input exists, so the run fails at LAMMPS time with 'Cannot open ReaxFF control file'; the hook cannot see the potential_control port, so this accepted behavior is documented here and in _hooks.py.",
+  "description": "Reactive system run with ReaxFF (LAMMPS REAXFF package). Injects atom_style charge (q column written as 0.0 -- fix qeq/reaxff overwrites charges at runtime; atom_style charge has no topology, so no Bonds/Angles/... sections are emitted even when the structure carries a bonds array, and connectivity is optional/ignored), pair_style reaxff <control file> (the first pair_style reaxff arg is the control file 'cfile', doc/src/pair_reaxff.rst; base.py writes it as potential_control.dat when the potential_control input is given), an auto-generated pair_coeff * * <ffield> <species in ffield order> so the positional element mapping matches the atom-type numbering (base.py assigns atom-type ids in the potential's species order), and fix qeq/reaxff 1 0.0 10.0 1e-6 reaxff (modern style name registered in src/REAXFF/fix_qeq_reaxff.h; the params arg is required -- 'reaxff' pulls the QEq parameters from the pair_style reaxff ffield, see doc/src/fix_qeq_reaxff.rst). Requires a ReaxFF potential (pair_style reaxff) as the 'potential' input plus the control file as 'potential_control' -- both are declared via 'requires_ports', so a missing one is a validation error (InputValidationError naming the port) at process instantiation and again in prepare_for_submission, not a LAMMPS runtime failure; the validate hook (dotted path below) additionally rejects MLIP potentials, non-ReaxFF potentials and a missing ffield.",
   "required_fields": [],
   "optional_fields": [],
   "atom_style": "charge",
-  "pair_style_allow": ["reaxff"],
+  "pair_style_allow": [
+    "reaxff"
+  ],
   "pair_style_deny": [],
   "is_mlip": false,
   "requires_bonds": false,
   "requires_typed": false,
   "command_injections": [
-    {"command": "atom_style", "args": ["charge"]},
-    {"command": "pair_style", "args": ["reaxff", "{control_filename}"]},
-    {"command": "pair_coeff", "args": ["*", "*", "{potential_filename}", "{species}"]},
-    {"command": "fix", "args": ["qeq", "all", "qeq/reaxff", "1", "0.0", "10.0", "1e-6", "reaxff"]}
+    {
+      "command": "atom_style",
+      "args": [
+        "charge"
+      ]
+    },
+    {
+      "command": "pair_style",
+      "args": [
+        "reaxff",
+        "{control_filename}"
+      ]
+    },
+    {
+      "command": "pair_coeff",
+      "args": [
+        "*",
+        "*",
+        "{potential_filename}",
+        "{species}"
+      ]
+    },
+    {
+      "command": "fix",
+      "args": [
+        "qeq",
+        "all",
+        "qeq/reaxff",
+        "1",
+        "0.0",
+        "10.0",
+        "1e-6",
+        "reaxff"
+      ]
+    }
   ],
-  "validate": "aiida_lammps.validation.presets._hooks.validate_reactive"
+  "validate": "aiida_lammps.validation.presets._hooks.validate_reactive",
+  "requires_ports": [
+    "potential",
+    "potential_control"
+  ]
 }

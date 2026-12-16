@@ -143,12 +143,32 @@ package is missing. For profiles without the extra, the alternative is to run ty
 | `hybrid` | required (per-region assignment) | per-region potentials — **deferred, not implemented** |
 
 `forcefield` additionally requires a typed structure (`typing` array); run `lammps.typing` first (the
-base workchain does this automatically).
+base workchain does this automatically). Its `default_force_field` (`"opls-aa"`) is the default the
+base workchain passes to `lammps.typing` as `typing_force_field` when you do not set it explicitly.
+
+Per-preset notes:
+
+- **`atomic`** declares no `atom_style` (`null`), so it never constrains a user `atom_style` command —
+  with or without `system`, the rendered files are byte-identical in all cases (the writer defaults to
+  `atom_style atomic` when no `atom_style` command is present).
+- **`reactive`** declares `requires_ports: ["potential", "potential_control"]`: a missing port is an
+  `InputValidationError` naming the port at process instantiation and again in `prepare_for_submission`
+  (never a LAMMPS runtime failure). Atom-type ids in `structure.dat` follow the potential's `species`
+  order, so the injected `pair_coeff * * potential.dat <species...>` positional element mapping is
+  always correct, whatever the site order of the structure.
+- **`forcefield`** injects `labelmap atom <id label> ...` (ids = the atom-type numbers of
+  `structure.dat`, labels = the kinds' `lammps_type`), so coeff files and `pair_coeff` can use the
+  force-field labels instead of bare type ids.
+- **`rigid/CG`**: the similarity categories used by the *grouped typing* step (`lammps.typing`)
+  are a typing concern only — the injected `fix ... rigid molecule` does **not** use them: with
+  `bodystyle molecule`, LAMMPS groups atoms by their **molecule ID** (inferred from `bonds`), so
+  every molecule in a `constraints` group is one rigid body regardless of similarity categories.
 
 ## Limitations
 
-- **`hybrid` is deferred**: the `labelmap` / `Atom Type Labels` groundwork is in place, but per-region
-  molecule assignment and per-region potentials are not implemented.
+- **`hybrid` is deferred**: the `labelmap` / `Atom Type Labels` groundwork is in place (and used by
+  the `forcefield` preset), but per-region molecule assignment and per-region potentials are not
+  implemented.
 - **Coeff extraction status**: coeff files are extracted from the engine's LAMMPS export for
   `smirnoff` (openff-interchange) and `opls-aa` (parmed) when those packages are installed; extraction
   failures never fail typing (the serialized FF stays on the node as provenance). Bonded type ids are

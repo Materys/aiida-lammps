@@ -1,9 +1,9 @@
 {
   "name": "atomic",
-  "description": "Plain atomic system (LAMMPS atom_style atomic). Equivalent to not passing a 'system' input at all: no command injections, no extra fields. This is the baseline preset the other bundled presets build on.",
+  "description": "Plain atomic system (LAMMPS atom_style atomic). Equivalent to not passing a 'system' input at all: no command injections, no extra fields, and no atom_style constraint ('atom_style': null, so a user atom_style command never conflicts); lammps.base defaults to atom_style atomic when no atom_style command is given. This is the baseline preset the other bundled presets build on.",
   "required_fields": [],
   "optional_fields": [],
-  "atom_style": "atomic",
+  "atom_style": null,
   "pair_style_allow": null,
   "pair_style_deny": [],
   "is_mlip": false,

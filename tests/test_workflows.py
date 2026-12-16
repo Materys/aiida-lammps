@@ -551,10 +551,65 @@ def _calcfunctions_of(node):
     return [c for c in node.called if isinstance(c, orm.CalcFunctionNode)]
 
 
-def test_base_workchain_exposes_typing_force_field_default_opls_aa():
+def test_base_workchain_typing_force_field_port_optional():
+    """The typing_force_field port is optional: when omitted, the default is
+    resolved from the resolved system preset's 'default_force_field' (fallback
+    'opls-aa') at typing time."""
     port = LammpsBaseWorkChain.spec().inputs["typing_force_field"]
-    assert port.valid_type == orm.Str
-    assert port.default().value == "opls-aa"
+    assert orm.Str in (port.valid_type or ())
+    assert not port.required
+    with pytest.raises(RuntimeError):
+        port.default()  # no static default anymore: resolved from the preset
+
+
+def test_base_workchain_uses_preset_default_force_field(
+    aiida_profile, lammps_code, stub_force_field, stub_calc, monkeypatch
+):
+    """forcefield preset + no explicit typing_force_field -> the preset's
+    'default_force_field' ('opls-aa') is passed to the lammps.typing
+    calcfunction."""
+    # the 'opls-aa' backend is the stub here (no foyer/openff in the test env)
+    monkeypatch.setitem(FORCE_FIELD_BACKENDS, "opls-aa", stub_force_field)
+    structure = _water_structure(typed=False)
+    inputs = _wc_inputs(
+        lammps_code, structure, FF_COMMANDS, system={"preset": "forcefield"}
+    )
+    _outputs, node = run_get_node(LammpsBaseWorkChain, **inputs)
+    assert node.is_finished_ok, getattr(node, "exit_message", None)
+    calcfunctions = _calcfunctions_of(node)
+    assert len(calcfunctions) == 1
+    assert calcfunctions[0].inputs.force_field.value == "opls-aa"
+    assert stub_force_field.calls == [[0, 1, 2]]
+
+
+def test_base_workchain_uses_custom_preset_default_force_field(
+    aiida_profile, lammps_code, stub_force_field, stub_calc, monkeypatch
+):
+    """A (third-party) preset's 'default_force_field' wins over the global
+    'opls-aa' fallback when typing_force_field is omitted."""
+    import aiida_lammps.validation.presets as presets_module
+
+    spec = {
+        "name": "tp_typed",
+        "requires_typed": True,
+        "default_force_field": "stub-ff",
+        "command_injections": [],
+    }
+    preset = presets_module.SystemPreset.from_spec("tp_typed", spec)
+    real = presets_module.load_presets()
+    monkeypatch.setattr(
+        presets_module, "load_presets", lambda: {**real, "tp_typed": preset}
+    )
+    structure = _water_structure(typed=False)
+    inputs = _wc_inputs(
+        lammps_code, structure, FF_COMMANDS, system={"preset": "tp_typed"}
+    )
+    _outputs, node = run_get_node(LammpsBaseWorkChain, **inputs)
+    assert node.is_finished_ok, getattr(node, "exit_message", None)
+    calcfunctions = _calcfunctions_of(node)
+    assert len(calcfunctions) == 1
+    assert calcfunctions[0].inputs.force_field.value == "stub-ff"
+    assert stub_force_field.calls == [[0, 1, 2]]
 
 
 def test_base_workchain_runs_typing_before_calc_for_forcefield_preset(

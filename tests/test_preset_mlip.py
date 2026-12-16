@@ -23,18 +23,21 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import numpy as np
-import pytest
-
 from aiida import orm
 from aiida.common.exceptions import InputValidationError
 from aiida.common.folders import SandboxFolder
 from aiida.engine.utils import instantiate_process
 from aiida.manage.manager import get_manager
+import numpy as np
+import pytest
 
 from aiida_lammps.calculations.base import LammpsBaseCalculation
 from aiida_lammps.data.potential import LammpsPotentialData
-from aiida_lammps.validation.presets import available_presets, get_preset, validate_preset_inputs
+from aiida_lammps.validation.presets import (
+    available_presets,
+    get_preset,
+    validate_preset_inputs,
+)
 
 # Benign MLIP model fixture (torchscript pickle, scan verdict "allow",
 # auto-detected pair_style "mliap unified", model_family "torchscript")
@@ -108,9 +111,7 @@ def _read(folder, name):
 def _structure_with_bonds(structure_al) -> orm.StructureData:
     """A copy of the Al structure carrying a 'bonds' named array."""
     structure = structure_al.clone()
-    structure.set_array(
-        "bonds", np.asarray([[0, 1], [1, 2], [2, 3]], dtype=np.int64)
-    )
+    structure.set_array("bonds", np.asarray([[0, 1], [1, 2], [2, 3]], dtype=np.int64))
     return structure
 
 
@@ -288,9 +289,7 @@ def test_validate_preset_inputs_mlip_requires_mlip_potential(potential_lj):
     preset = get_preset("mlip")
     assert not potential_lj.is_mlip
     with pytest.raises(InputValidationError, match="MLIP") as excinfo:
-        validate_preset_inputs(
-            preset, {"preset": "mlip"}, potential=potential_lj
-        )
+        validate_preset_inputs(preset, {"preset": "mlip"}, potential=potential_lj)
     assert "mliap" in str(excinfo.value) or "is_mlip" in str(excinfo.value)
 
 
@@ -310,7 +309,9 @@ def test_validate_preset_inputs_mlip_pair_style_allow(potential_mlip):
         preset,
         {"preset": "mlip"},
         potential=potential_mlip,
-        commands=[{"command": "pair_style", "args": ["mliap", "unified", "potential.dat"]}],
+        commands=[
+            {"command": "pair_style", "args": ["mliap", "unified", "potential.dat"]}
+        ],
     )
     validate_preset_inputs(preset, {"preset": "mlip"}, potential=potential_mlip)
 

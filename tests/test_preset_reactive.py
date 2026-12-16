@@ -203,6 +203,7 @@ class _FakePotential:
 def test_reactive_preset_registered():
     preset = get_preset("reactive")
     assert preset.atom_style == "charge"
+    assert preset.requires_ports == ("potential", "potential_control")
     assert preset.pair_style_allow == ("reaxff",)
     assert preset.pair_style_deny == ()
     assert preset.is_mlip is False
@@ -246,6 +247,42 @@ def test_reactive_golden_input_in_and_files(
     assert _read_bytes(folder, "potential_control.dat") == CONTROL_BYTES
     assert "potential_control.dat" in folder.get_content_list()
     assert calcinfo.codes_info[0].cmdline_params == ["-in", "input.in"]
+
+
+def test_reactive_type_ids_follow_potential_species_order(
+    aiida_profile, lammps_code, potential_reaxff, control_file
+):
+    """Site order differs from the potential's species order: atom-type ids in
+    structure.dat still follow the species order (O=1, H=2), so the injected
+    'pair_coeff * * potential.dat O H' positional mapping is correct."""
+    # H-first water molecule (site order H, H, O) vs ffield species order [O, H]
+    structure = orm.StructureData(
+        cell=[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]]
+    )
+    structure.append_atom(position=[0.757, 0.586, 0.0], symbols="H")
+    structure.append_atom(position=[0.143, 1.517, 0.4], symbols="H")
+    structure.append_atom(position=[0.0, 0.0, 0.0], symbols="O")
+    structure.set_array("bonds", np.array([[2, 0], [2, 1]]))
+    process = _make_process(
+        lammps_code,
+        structure,
+        REACTIVE_COMMANDS,
+        system={"preset": "reactive"},
+        potential=potential_reaxff,
+        potential_control=control_file,
+    )
+    folder, _ = _prepare(process)
+    structure_dat = _read(folder, "structure.dat")
+    atoms = _atoms_section(structure_dat)
+    # atom_style charge: id type q x y z -- H sites get type 2, O site type 1
+    assert [line[1] for line in atoms] == ["2", "2", "1"]
+    masses = {
+        line.split()[0]: float(line.split()[1])
+        for line in structure_dat.split("\nMasses\n\n")[1].split("\n\n")[0].splitlines()
+    }
+    assert masses == {"1": 15.9994, "2": 1.00794}  # id 1 = O, id 2 = H
+    input_in = _read(folder, "input.in")
+    assert "pair_coeff * * potential.dat O H" in input_in.splitlines()
 
 
 def test_reactive_structure_dat_q_column_no_topology_sections(
@@ -303,7 +340,7 @@ def test_reactive_structure_without_bonds_accepted(
 
 
 def test_reactive_non_reaxff_potential_rejected_at_instantiation(
-    aiida_profile, lammps_code, structure_h2o, potential_lj_oh
+    aiida_profile, lammps_code, structure_h2o, potential_lj_oh, control_file
 ):
     """reactive + a non-ReaxFF potential -> error listing the allowed pair styles."""
     with pytest.raises(ValueError, match="reaxff") as excinfo:
@@ -313,6 +350,7 @@ def test_reactive_non_reaxff_potential_rejected_at_instantiation(
             REACTIVE_COMMANDS,
             system={"preset": "reactive"},
             potential=potential_lj_oh,  # pair_style lj/cut, species O H
+            potential_control=control_file,
         )
     message = str(excinfo.value)
     assert "['reaxff']" in message  # allowed pair styles are listed
@@ -350,19 +388,17 @@ def test_reactive_non_reaxff_potential_rejected_at_prepare(
 def test_reactive_no_potential_input_rejected(
     aiida_profile, lammps_code, structure_h2o
 ):
-    """The injected pair_coeff needs the ffield file; without a 'potential'
-    input the hook gives a clear error already at instantiation."""
-    with pytest.raises(ValueError, match="no 'potential' input") as excinfo:
+    """The preset declares requires_ports ['potential', 'potential_control']; a
+    missing 'potential' input is a validation error naming the port, already
+    at instantiation (not a LAMMPS runtime failure)."""
+    with pytest.raises(ValueError, match="requires the 'potential' input") as excinfo:
         _make_process(
             lammps_code,
             structure_h2o,
             REACTIVE_COMMANDS,
             system={"preset": "reactive"},
         )
-    message = str(excinfo.value)
-    assert "pair_coeff" in message
-    assert "potential.dat" in message  # the ffield file name
-    assert "potential_control" in message  # the control file is mentioned too
+    assert "'reactive'" in str(excinfo.value)
 
 
 def test_potential_control_without_potential_rejected(
@@ -383,15 +419,36 @@ def test_potential_control_without_potential_rejected(
         _prepare(process)
 
 
-def test_reactive_missing_control_file_documented_enforcement(
+def test_reactive_missing_control_file_rejected_at_instantiation(
     aiida_profile, lammps_code, structure_h2o, potential_reaxff
 ):
-    """Chosen behavior for the reverse case (potential given, no
-    potential_control): the hook cannot see the potential_control port, so the
-    injected 'pair_style reaxff potential_control.dat' reference is the
-    enforcement -- the file is only written when the input exists, and a run
-    without it fails at LAMMPS time ('Cannot open ReaxFF control file').
-    Validation passes and the reference is rendered."""
+    """potential given but no potential_control: the preset's requires_ports
+    makes this a validation error naming the port at process instantiation --
+    not a LAMMPS runtime failure ('Cannot open ReaxFF control file')."""
+    with pytest.raises(ValueError, match="requires the 'potential_control' input"):
+        _make_process(
+            lammps_code,
+            structure_h2o,
+            REACTIVE_COMMANDS,
+            system={"preset": "reactive"},
+            potential=potential_reaxff,
+        )
+
+
+def test_reactive_missing_control_file_rejected_at_prepare(
+    aiida_profile, lammps_code, structure_h2o, potential_reaxff, monkeypatch
+):
+    """prepare_for_submission re-checks requires_ports against the full
+    inputs namespace (never trusts validated-once state): instantiate with a
+    registry whose reactive preset has no requires_ports, then restore the
+    real registry and prepare -> InputValidationError naming the port."""
+    from dataclasses import replace
+
+    from aiida_lammps.validation import presets
+
+    real = presets.load_presets()
+    relaxed = {**real, "reactive": replace(real["reactive"], requires_ports=())}
+    monkeypatch.setattr(presets, "load_presets", lambda: relaxed)
     process = _make_process(
         lammps_code,
         structure_h2o,
@@ -399,15 +456,35 @@ def test_reactive_missing_control_file_documented_enforcement(
         system={"preset": "reactive"},
         potential=potential_reaxff,
     )
+    monkeypatch.undo()  # restore the real registry: requires_ports is back on
+    with pytest.raises(
+        InputValidationError, match="requires the 'potential_control' input"
+    ):
+        _prepare(process)
+
+
+def test_reactive_golden_run_renders_control_file_reference(
+    aiida_profile, lammps_code, structure_h2o, potential_reaxff, control_file
+):
+    """With both required ports given, validation passes and the injected
+    'pair_style reaxff potential_control.dat' reference is rendered."""
+    process = _make_process(
+        lammps_code,
+        structure_h2o,
+        REACTIVE_COMMANDS,
+        system={"preset": "reactive"},
+        potential=potential_reaxff,
+        potential_control=control_file,
+    )
     folder, _ = _prepare(process)
     input_in = _read(folder, "input.in")
     assert "pair_style reaxff potential_control.dat" in input_in.splitlines()
-    assert "potential_control.dat" not in folder.get_content_list()
+    assert _read_bytes(folder, "potential_control.dat") == CONTROL_BYTES
     assert _read_bytes(folder, "potential.dat") == FFIELD_BYTES
 
 
 def test_reactive_user_pair_style_conflict_rejected(
-    aiida_profile, lammps_code, structure_h2o, potential_reaxff
+    aiida_profile, lammps_code, structure_h2o, potential_reaxff, control_file
 ):
     """A user pair_style differing from the injected one is a conflict error."""
     commands = [
@@ -422,6 +499,7 @@ def test_reactive_user_pair_style_conflict_rejected(
             commands,
             system={"preset": "reactive"},
             potential=potential_reaxff,
+            potential_control=control_file,
         )
 
 

@@ -1,6 +1,6 @@
 {
   "name": "forcefield",
-  "description": "Classical force-field run (LAMMPS atom_style full). The structure must be typed (a per-atom 'typing' array, produced by the 'lammps.typing' calcfunction or supplied by the user -- error message points at 'lammps.typing') and must carry a 'bonds' array (molecule IDs are inferred from it by lammps.base and rendered into the 'Atoms # full' section together with the q column from the 'charges' array and the Bonds/Angles/... sections; an 'Atom Type Labels' section is emitted when every kind carries a 'lammps_type' property). The preset injects 'atom_style full', 'special_bonds {system_special_bonds}' (optional field 'special_bonds', default 'charmm' via field_defaults; 'amber' is also valid -- both are enums of the 'special_bonds' keyword in the bundled schema lammps-13Nov2026.json), 'pair_modify mix geometric' (geometric combination rules, as OPLS-AA/CHARMM expect) and 'kspace_style pppm 1.0e-4' (long-range Coulomb solver for the q column; both commands exist in the bundled schema with those args). The 'potential' input must be a classical force-field potential (pair_style like lj/charmm/coul/long or lj/cut/coul/long, or a potential node with model_family 'forcefield' as produced by lammps.typing): MLIP model files are rejected by pair_style_deny ['mliap'] and again by the validate hook (dotted path below) with a clear forcefield-vs-MLIP message; a potential declaring a non-classic pair style (e.g. eam) is rejected by the hook. A 'potential_control' input is not meaningful for this preset, but the hook signature (hook(preset, system, structure, potential, commands)) cannot see the potential_control port, so its presence is not checked here -- documented in _ff_hooks.py. Injected commands pass through the full schema/denylist/sanitization pipeline because augmentation runs before command-list validation.",
+  "description": "Classical force-field run (LAMMPS atom_style full). The structure must be typed (a per-atom 'typing' array, produced by the 'lammps.typing' calcfunction or supplied by the user -- error message points at 'lammps.typing') and must carry a 'bonds' array (molecule IDs are inferred from it by lammps.base and rendered into the 'Atoms # full' section together with the q column from the 'charges' array and the Bonds/Angles/... sections; an 'Atom Type Labels' section is emitted when every kind carries a 'lammps_type' property). The preset injects 'atom_style full', 'special_bonds {system_special_bonds}' (optional field 'special_bonds', default 'charmm' via field_defaults; 'amber' is also valid -- both are enums of the 'special_bonds' keyword in the bundled schema lammps-13Nov2026.json), 'labelmap atom {atom_type_labels}' (atom-type id -> force-field label pairs from the kinds' 'lammps_type' properties, ids assigned in the potential's species order exactly like the structure.dat writer, so labels align with the atom-type numbering; 'labelmap' is a setup command, so it lands before read_data), 'pair_modify mix geometric' (geometric combination rules, as OPLS-AA/CHARMM expect) and 'kspace_style pppm 1.0e-4' (long-range Coulomb solver for the q column; both commands exist in the bundled schema with those args). The 'potential' input must be a classical force-field potential (pair_style like lj/charmm/coul/long or lj/cut/coul/long, or a potential node with model_family 'forcefield' as produced by lammps.typing): MLIP model files are rejected by pair_style_deny ['mliap'] and again by the validate hook (dotted path below) with a clear forcefield-vs-MLIP message; a potential declaring a non-classic pair style (e.g. eam) is rejected by the hook. A 'potential_control' input is not meaningful for this preset, but the hook signature (hook(preset, system, structure, potential, commands)) cannot see the potential_control port, so its presence is not checked here -- documented in _ff_hooks.py. Injected commands pass through the full schema/denylist/sanitization pipeline because augmentation runs before command-list validation. The preset also declares 'default_force_field': \"opls-aa\", which the lammps.base workchain uses as the default 'typing_force_field' when this preset is selected and no explicit force field is given.",
   "required_fields": [],
   "optional_fields": [
     "special_bonds"
@@ -18,6 +18,13 @@
       "command": "atom_style",
       "args": [
         "full"
+      ]
+    },
+    {
+      "command": "labelmap",
+      "args": [
+        "atom",
+        "{atom_type_labels}"
       ]
     },
     {
@@ -44,5 +51,6 @@
   "field_defaults": {
     "special_bonds": "charmm"
   },
-  "validate": "aiida_lammps.validation.presets._ff_hooks.validate_forcefield"
+  "validate": "aiida_lammps.validation.presets._ff_hooks.validate_forcefield",
+  "default_force_field": "opls-aa"
 }
