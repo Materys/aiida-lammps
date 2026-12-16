@@ -298,12 +298,12 @@ def test_output_arrays_kinds_and_potential(aiida_profile, stub_backend):
     assert typed.get_array("bonds").tolist() == ethanol_bonds(0)
     assert np.allclose(typed.get_array("bond_types"), np.ones(8))
 
-    # kinds rebuilt with lammps_type (matching the typing array) and the FF label
+    # kinds rebuilt with lammps_type = FF label string, potential_symbol = element
     ethanol_elements = ["C", "C", "O", "H", "H", "H", "H", "H", "H"]
     for i, site in enumerate(typed.sites):
         properties = typed.get_kind(site.kind_name).properties
-        assert properties["lammps_type"] == int(typing[i])
-        assert properties["potential_symbol"] == f"{ethanol_elements[i]}{i}"
+        assert properties["lammps_type"] == f"{ethanol_elements[i]}{i}"
+        assert properties["potential_symbol"] == ethanol_elements[i]
     # one kind per distinct (element, FF type): 9 atoms -> 9 distinct labels here
     assert len(typed.kinds) == 9
 
@@ -389,7 +389,7 @@ def test_trappe_backend_united_atom_zero_charges(aiida_profile):
     assert np.allclose(charges, 0.0)  # united-atom TraPPE: q = 0
     # chain ends (1 bond) and inner atoms (2 bonds) get distinct UA labels
     labels = {
-        int(t): typed.get_kind(site.kind_name).properties["potential_symbol"]
+        int(t): typed.get_kind(site.kind_name).properties["lammps_type"]
         for site, t in zip(typed.sites, typed.get_array("typing"))
     }
     assert sorted(set(labels.values())) == ["C1", "C2"]
@@ -696,3 +696,27 @@ def test_bonded_types_unknown_kind_raises(aiida_profile, monkeypatch):
 
     with pytest.raises(TypingError, match="bogus"):
         lammps_typing(structure=structure)
+
+
+def test_typed_output_kind_properties_and_labels_section(aiida_profile):
+    """Contract: lammps_type = FF label string (writer type key + Atom Type Labels),
+    potential_symbol = element (species check passes on the typing output)."""
+    from aiida_lammps.data.potential import check_species
+    from aiida_lammps.parsers.utils import generate_lammps_structure
+
+    structure = make_structure(ethanol_atoms([0.0, 0.0, 0.0]), bonds=ethanol_bonds(0))
+    result = lammps_typing(structure=structure, force_field=orm.Str("trappe"))
+    typed = result["structure"]
+    potential = result["potential"]
+    for site in typed.sites:
+        props = typed.get_kind(site.kind_name).properties
+        assert isinstance(props["lammps_type"], str)
+        assert props["potential_symbol"] in ("C", "H", "O")
+    check_species(potential, typed)  # must not raise: potential_symbol is the element
+    content, _ = generate_lammps_structure(typed, "full")
+    assert "Atom Type Labels" in content
+    section = content.split("Atom Type Labels")[1].split("Atoms")[0]
+    pairs = [ln.split() for ln in section.splitlines() if ln.strip()]
+    # no bare int ids as labels: every label is a real FF label (element+coordination)
+    for type_id, label in pairs:
+        assert label[0] in ("C", "H", "O"), f"label {label!r} is not an FF label"

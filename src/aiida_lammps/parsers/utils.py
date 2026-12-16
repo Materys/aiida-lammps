@@ -10,7 +10,11 @@ from typing import Any
 from aiida import orm
 import numpy as np
 
-from aiida_lammps.data.potential import KIND_CHARGE_KEY, KIND_POTENTIAL_SYMBOL_KEY
+from aiida_lammps.data.potential import (
+    KIND_CHARGE_KEY,
+    KIND_LAMMPS_TYPE_KEY,
+    KIND_POTENTIAL_SYMBOL_KEY,
+)
 
 # atom_style -> LAMMPS atom-vec field flags
 SUPPORTED_ATOM_STYLES = ("atomic", "charge", "molecular", "full")
@@ -41,14 +45,18 @@ _ALL_TOPOLOGY_ARRAYS = tuple(
 
 
 def _kind_type_key(kind) -> str:
-    """Atom-type key of a kind: its ``potential_symbol`` property when present.
+    """Atom-type key of a kind: its ``lammps_type`` (force-field label) when present,
+    else its ``potential_symbol`` (element), else the kind name.
 
     Falls back to the kind name (the legacy first-appearance ordering), so
     structures without kind properties render byte-identically to before.
-    Kinds sharing a potential symbol (e.g. several C kinds in a ReaxFF run)
-    collapse onto the same atom type.
+    Kinds sharing a key (e.g. several C kinds in a ReaxFF run) collapse onto the
+    same atom type.
     """
     properties = getattr(kind, "properties", {}) or {}
+    label = properties.get(KIND_LAMMPS_TYPE_KEY)
+    if label is not None:
+        return str(label)
     symbol = properties.get(KIND_POTENTIAL_SYMBOL_KEY)
     if symbol:
         return str(symbol)

@@ -6,8 +6,8 @@ inferred from coordinates) and a ``force_field`` name (an :class:`orm.Str`,
 default ``'opls-aa'``), and returns a **new** ``StructureData`` (the input is
 never mutated) carrying per-atom ``typing`` (N,) int force-field type ids,
 ``charges`` (N,) float, ``molecule_ids``, all topology arrays copied from the
-input, and kinds rebuilt with ``properties['lammps_type']`` (the int type id)
-and ``properties['potential_symbol']`` (the force-field type label). A
+input, and kinds rebuilt with ``properties['lammps_type']`` (the force-field
+label string) and ``properties['potential_symbol']`` (the element symbol). A
 :class:`~aiida_lammps.data.potential.LammpsPotentialData` holding the
 force-field file is emitted alongside as output ``potential``.
 
@@ -94,6 +94,7 @@ from aiida_lammps.data.potential import (
     KEY_PAIR_STYLE,
     KEY_SCAN_VERDICT,
     KEY_SPECIES,
+    KIND_LAMMPS_TYPE_KEY,
     KIND_POTENTIAL_SYMBOL_KEY,
     LammpsPotentialData,
 )
@@ -103,7 +104,6 @@ TYPING_ARRAY = "typing"
 #: Named array on the typed structure holding the per-atom charge.
 CHARGES_ARRAY = "charges"
 #: Kind property holding the per-atom FF type id (int).
-KIND_LAMMPS_TYPE_KEY = "lammps_type"
 #: Attribute on the emitted potential node mapping type id -> FF type label.
 KEY_TYPE_LABELS = "type_labels"
 #: Attribute on the emitted potential node holding the serialized force-field
@@ -437,8 +437,9 @@ def _build_typed_structure(
     """New StructureData with all input arrays plus rebuilt, typed kinds.
 
     Each kind is renamed to ``<old kind name>_<lammps_type>`` and gains the
-    ``lammps_type`` (int id) and ``potential_symbol`` (FF label) properties,
-    preserving any pre-existing kind properties.
+    ``lammps_type`` (the force-field label string, e.g. ``'CT'``) and
+    ``potential_symbol`` (the element symbol, kept for the species check)
+    properties, preserving any pre-existing kind properties.
     """
     typed = orm.StructureData(cell=structure.cell, pbc=structure.pbc)
     for name in structure.get_arraynames():
@@ -454,8 +455,10 @@ def _build_typed_structure(
             suffix += 1
         used_names.add(name)
         properties = dict(getattr(kind, "properties", {}) or {})
-        properties[KIND_LAMMPS_TYPE_KEY] = type_id
-        properties[KIND_POTENTIAL_SYMBOL_KEY] = str(atom_labels[i])
+        properties[KIND_LAMMPS_TYPE_KEY] = str(atom_labels[i])
+        # potential_symbol stays the ELEMENT (species check); keep a user-set one
+        if KIND_POTENTIAL_SYMBOL_KEY not in properties:
+            properties[KIND_POTENTIAL_SYMBOL_KEY] = str(kind.symbols[0])
         typed.append_atom(
             position=list(site.position),
             symbols=list(kind.symbols),

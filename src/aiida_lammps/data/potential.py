@@ -36,6 +36,11 @@ KEY_SCAN_VERDICT = "scan_verdict"
 # symbol used for the species check, e.g. ``Kind('X', properties={'potential_symbol': 'Al'})``.
 KIND_POTENTIAL_SYMBOL_KEY = "potential_symbol"
 
+# Key in a Kind's ``properties`` (aiida-core fork) holding the force-field atom-type
+# label (e.g. ``opls_135``, a SMIRKS). Used as the atom-type key/label by the structure
+# writer; ``potential_symbol`` stays the element symbol for the species check.
+KIND_LAMMPS_TYPE_KEY = "lammps_type"
+
 # Key in a Kind's ``properties`` (aiida-core fork) carrying the per-site partial
 # charge; the structure writer falls back to it when the structure has no
 # 'charges' named array (before ``charge_dict``, then 0.0).
