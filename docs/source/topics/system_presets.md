@@ -88,13 +88,18 @@ potential = result["potential"] # LammpsPotentialData carrying the force-field f
   `"opls-aa"`). Bundled registry: `"opls-aa"`/`"oplsaa"` (Foyer OPLS-AA), `"smirnoff"`/`"sage"`/
   `"smirnoff-2.2.1"`, `"2.2.0"`, `"2.1.0"`, `"2.0.0"` and `"openff-<version>"` (OpenFF Sage),
   `"parsley"`/`"smirnoff-1.5.1"`/`"1.4.0"` (OpenFF Parsley), `"uff"`, `"dreiding"`, `"amber14"`,
-  `"charmm36"` (OpenMM XML via Foyer), `"gaff"`/`"gaff2"`/`"gaff-2.2"` (GAFF2 via the
+  `"charmm36"`/`"charmm36m"`, `"amber03"`/`"amber10"`/`"amber99sb"`/`"amber99sbildn"`,
+  `"uff"`, `"dreiding"` (OpenMM XML via Foyer; amoeba2013/eef1/absinth are polarizable or
+  implicit-solvent and deliberately not registered), `"smirnoff99frosst"`, `"gaff"`/`"gaff2"`/`"gaff-2.2"` (GAFF2 via the
   `openmmforcefields` package — bare GAFF XML types atoms with q=0; AM1-BCC charges need
   AmberTools' `antechamber`, register a custom backend for that), `"trappe"` (united-atom,
   q=0), `"espaloma"` (ML, via `openff-esp`). Versioned offxml names depend on the installed `openff-forcefields` package;
   `uff`/`dreiding`/`amber14`/`charmm36` on the installed `openmm` package. Dynamic families (parameter files loaded lazily, only when used):
-  `"smirnoff:<offxml-name>"` / `"openff:<offxml-name>"` for any offxml shipped by
-  `openff-forcefields` (Sage `openff-2.x`, Parsley `openff-1.x`, ...; default `openff-2.1.0`),
+  `"smirnoff:<offxml-name>"` / `"openff:<offxml-name>"` for ANY offxml shipped by
+  `openff-forcefields` (Sage `openff-2.x`, Parsley `openff-1.x`, smirnoff99Frosst, ... — list
+  them at runtime with `openff.toolkit...get_available_force_fields()`; default
+  `openff-2.1.0`). OpenFF loads only offxml; OpenMM XML is NOT convertible to offxml, it goes
+  through the foyer route instead,
   `"foyer:<builtin-or-xml-path>"` for any OpenMM XML force field (foyer builtins such as
   `oplsaa`, `openmm-data:<rel>` for the openmm app-data dir (amber14, charmm36, dreiding,
   uff), `ommff:<xml>` for the openmmforcefields package (gaff-2.x), or a plain path), and

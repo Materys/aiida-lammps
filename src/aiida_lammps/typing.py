@@ -1237,6 +1237,16 @@ register_force_field(
     ),
 )
 register_force_field("charmm36", _make_foyer_backend("openmm-data:charmm36.xml"))
+register_force_field("charmm36m", _make_foyer_backend("openmm-data:charmm36m.xml"))
+register_force_field("amber03", _make_foyer_backend("openmm-data:amber03.xml"))
+register_force_field("amber10", _make_foyer_backend("openmm-data:amber10.xml"))
+register_force_field("amber99sb", _make_foyer_backend("openmm-data:amber99sb.xml"))
+register_force_field(
+    "amber99sbildn", _make_foyer_backend("openmm-data:amber99sbildn.xml")
+)
+# NOTE: amoeba2013/eef1/absinth in openmm's data dir are polarizable or implicit-solvent
+# FFs with no plain-LJ LAMMPS equivalent — deliberately NOT registered.
+register_force_field("smirnoff99frosst", _make_openff_backend("smirnoff99Frosst"))
 # GAFF/GAFF2 XML ships in the openmmforcefields package (not core openmm); charges come
 # from antechamber (AmberTools) — the bare XML types atoms with q=0 unless combined with it
 register_force_field("gaff", _make_foyer_backend("ommff:gaff-2.4.xml"))
