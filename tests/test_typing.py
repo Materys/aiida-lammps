@@ -778,11 +778,18 @@ def test_bundled_force_field_registry_expanded_and_lazy():
         "sage",
         "parsley",
         "trappe",
-        "uff",
-        "dreiding",
         "amber14",
         "charmm36",
+        "charmm36m",
+        "amber03",
+        "amber10",
+        "amber99sb",
+        "amber99sbildn",
+        "smirnoff99frosst",
         "espaloma",
+        "gaff-bcc",
+        "gaff2-bcc",
+        "gaff2-resp",
         "smirnoff-2.2.1",
         "smirnoff-2.2.0",
         "smirnoff-2.1.0",
@@ -807,14 +814,13 @@ def test_default_pair_style_is_family_aware():
 
     assert _default_pair_style("opls-aa") == "lj/cut/coul/long"
     assert _default_pair_style("trappe") == "lj/cut"
-    assert _default_pair_style("uff") == "lj/cut"
-    assert _default_pair_style("dreiding") == "lj/cut"
-    assert _default_pair_style("foyer:uff") == "lj/cut"
+    # charge-free FFs are not bundled, but if reached via the dynamic path they map to lj/cut
+    assert _default_pair_style("foyer:openmm-data:uff.xml") == "lj/cut"
+    assert _default_pair_style("foyer:ommff:gaff-2.4.xml") == "lj/cut"
     assert _default_pair_style("charmm36") == "lj/charmm/coul/long"
     assert _default_pair_style("smirnoff") == "lj/cut/coul/long"
     assert _default_pair_style("smirnoff:openff-2.2.0") == "lj/cut/coul/long"
     assert _default_pair_style("sage") == "lj/cut/coul/long"
-    assert _default_pair_style("gaff2") == "lj/cut"  # bare GAFF XML has q=0
     assert _default_pair_style("gaff-bcc") == "lj/cut/coul/long"  # antechamber charges
     assert _default_pair_style("gaff2-resp") == "lj/cut/coul/long"
     assert _default_pair_style("amber14") == "lj/cut/coul/long"
@@ -852,3 +858,19 @@ def test_gaff_bcc_requires_ambertools(monkeypatch):
     with pytest.raises(TypingError, match="AmberTools"):
         backend(structure, list(range(len(structure.sites))), inference)
     assert "parmed" not in sys.modules
+
+
+def test_charge_free_ffs_not_in_bundled_registry():
+    """Bare charge-free FFs (uff/dreiding/gaff XML) must not be offered by name."""
+    from aiida_lammps.typing import (
+        FORCE_FIELD_BACKENDS,
+        TypingError,
+        get_force_field_backend,
+    )
+
+    for name in ("uff", "dreiding", "gaff", "gaff2", "gaff-2.2"):
+        assert name not in FORCE_FIELD_BACKENDS
+        with pytest.raises(TypingError):
+            get_force_field_backend(name)
+    # but explicitly reachable via the dynamic foyer path
+    assert callable(get_force_field_backend("foyer:openmm-data:uff.xml"))

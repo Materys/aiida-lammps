@@ -88,14 +88,14 @@ potential = result["potential"] # LammpsPotentialData carrying the force-field f
   `"opls-aa"`). Bundled registry: `"opls-aa"`/`"oplsaa"` (Foyer OPLS-AA), `"smirnoff"`/`"sage"`/
   `"smirnoff-2.2.1"`, `"2.2.0"`, `"2.1.0"`, `"2.0.0"` and `"openff-<version>"` (OpenFF Sage),
   `"parsley"`/`"smirnoff-1.5.1"`/`"1.4.0"` (OpenFF Parsley), `"uff"`, `"dreiding"`, `"amber14"`,
-  `"charmm36"`/`"charmm36m"`, `"amber03"`/`"amber10"`/`"amber99sb"`/`"amber99sbildn"`,
-  `"uff"`, `"dreiding"` (OpenMM XML via Foyer; amoeba2013/eef1/absinth are polarizable or
-  implicit-solvent and deliberately not registered), `"smirnoff99frosst"`, `"gaff"`/`"gaff2"`/`"gaff-2.2"` (GAFF2 bare XML via
-  `openmmforcefields` — q=0, charge-free, `lj/cut`; only correct for nonpolar systems),
-  `"gaff-bcc"`/`"gaff2-bcc"`/`"gaff2-resp"` (GAFF2 WITH charges via AmberTools
-  `antechamber`+`parmchk2` on PATH, conda package; parmed exports the LAMMPS coeff file;
-  `lj/cut/coul/long`), `"trappe"` (united-atom,
-  q=0), `"espaloma"` (ML, via `openff-esp`). Versioned offxml names depend on the installed `openff-forcefields` package;
+  `"charmm36"`/`"charmm36m"`, `"amber03"`/`"amber10"`/`"amber14"`/`"amber99sb"`/`"amber99sbildn"`
+  (OpenMM XML via Foyer), `"smirnoff99frosst"`, `"gaff-bcc"`/`"gaff2-bcc"`/`"gaff2-resp"`
+  (GAFF2 WITH charges via AmberTools `antechamber`+`parmchk2`, conda package),
+  `"trappe"` (united-atom, q=0 by design), `"espaloma"` (ML, via `openff-esp`).
+  Charge-free FFs (uff, dreiding, bare GAFF XML) are deliberately NOT registered — q=0 would
+  be silently wrong for polar systems; reach them explicitly via `foyer:openmm-data:uff.xml`
+  / `foyer:ommff:gaff-2.4.xml` if you really want them. amoeba2013/eef1/absinth are
+  polarizable or implicit-solvent and not supported. Versioned offxml names depend on the installed `openff-forcefields` package;
   `uff`/`dreiding`/`amber14`/`charmm36` on the installed `openmm` package. Dynamic families (parameter files loaded lazily, only when used):
   `"smirnoff:<offxml-name>"` / `"openff:<offxml-name>"` for ANY offxml shipped by
   `openff-forcefields` (Sage `openff-2.x`, Parsley `openff-1.x`, smirnoff99Frosst, ... — list
@@ -106,11 +106,9 @@ potential = result["potential"] # LammpsPotentialData carrying the force-field f
   `oplsaa`, `openmm-data:<rel>` for the openmm app-data dir (amber14, charmm36, dreiding,
   uff), `ommff:<xml>` for the openmmforcefields package (gaff-2.x), or a plain path), and
   `"espaloma:<model>"` (best effort, via `openff-esp`; register a custom backend with
-  `register_force_field` for full control). Charge-free FFs — `trappe`, `uff`, `dreiding`, and bare `gaff`/`gaff2` XML — yield q=0
-  (default pair style `lj/cut`, pair with `atom_style molecular` presets); use the
-  `gaff-bcc`/`gaff2-resp` variants when charges matter. All other registered FFs
-  carry charges (`lj/cut/coul/long` or `lj/charmm/coul/long`, pair with `atom_style full`).
-  Check each parameter file's license before redistributing it.
+  `register_force_field` for full control). Only charge-bearing FFs are registered by name (`lj/cut/coul/long` or
+  `lj/charmm/coul/long`, pair with `atom_style full`), plus `trappe` which is united-atom
+  (q=0 by design, `lj/cut`). Check each parameter file's license before redistributing it.
 - **grouped typing**: molecules are inferred from `bonds` and bucketed by topological similarity
   (Weisfeiler-Lehman signature + explicit isomorphism check), and the force field runs **once per
   category** on the category representative; per-atom results are back-mapped to all members through

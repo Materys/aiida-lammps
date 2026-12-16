@@ -1380,14 +1380,15 @@ for _v in ("2.2.1", "2.2.0", "2.1.0", "2.0.0"):
 register_force_field("parsley", _make_openff_backend("openff-1.5.1"))
 for _v in ("1.5.1", "1.4.0"):
     register_force_field(f"smirnoff-{_v}", _make_openff_backend(f"openff-{_v}"))
-register_force_field("uff", _make_foyer_backend("openmm-data:uff.xml"))
-register_force_field("dreiding", _make_foyer_backend("openmm-data:dreiding.xml"))
 register_force_field(
     "amber14",
     _make_foyer_backend(
         "openmm-data:amber14/protein.ff14SB.xml,openmm-data:amber14/tip3p.xml"
     ),
 )
+# Charge-free FFs (uff, dreiding, bare gaff XML) are deliberately NOT registered: q=0
+# silently would be wrong for polar systems. They remain reachable explicitly via the
+# dynamic path, e.g. foyer:openmm-data:uff.xml or foyer:ommff:gaff-2.4.xml.
 register_force_field("charmm36", _make_foyer_backend("openmm-data:charmm36.xml"))
 register_force_field("charmm36m", _make_foyer_backend("openmm-data:charmm36m.xml"))
 register_force_field("amber03", _make_foyer_backend("openmm-data:amber03.xml"))
@@ -1399,13 +1400,10 @@ register_force_field(
 # NOTE: amoeba2013/eef1/absinth in openmm's data dir are polarizable or implicit-solvent
 # FFs with no plain-LJ LAMMPS equivalent — deliberately NOT registered.
 register_force_field("smirnoff99frosst", _make_openff_backend("smirnoff99Frosst"))
-# GAFF/GAFF2 XML ships in the openmmforcefields package (not core openmm); charges come
-# from antechamber (AmberTools) — the bare XML types atoms with q=0 unless combined with it
-register_force_field("gaff", _make_foyer_backend("ommff:gaff-2.4.xml"))
+# GAFF2 with real charges via AmberTools; the bare openmmforcefields XML (q=0) is NOT
+# registered — see the note above.
 register_force_field("gaff-bcc", _make_gaff_bcc_backend("gaff-2.4.xml", "bcc"))
 register_force_field("gaff2-bcc", _make_gaff_bcc_backend("gaff-2.4.xml", "bcc"))
 register_force_field("gaff2-resp", _make_gaff_bcc_backend("gaff-2.4.xml", "resp"))
-register_force_field("gaff2", _make_foyer_backend("ommff:gaff-2.4.xml"))
-register_force_field("gaff-2.2", _make_foyer_backend("ommff:gaff-2.2.xml"))
 register_force_field("trappe", _backend_trappe)
 register_force_field("espaloma", _make_espaloma_backend("latest"))
