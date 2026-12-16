@@ -3,25 +3,38 @@
 The v2 calculation auto-rewrites the command list on restart
 (``read_data`` -> ``read_restart``), so the workchain only has to pass the
 restart source (``input_restartfile`` or ``parent_folder``).
+
+Optional automatic typing step: when the exposed ``lammps.system`` input
+resolves to a preset with ``requires_typed`` (e.g. ``forcefield``) and the
+exposed ``lammps.structure`` carries no ``typing`` named array, the outline
+runs the ``lammps.typing`` calcfunction *before* the calculation and feeds
+its outputs into the calculation inputs (``structure`` always, ``potential``
+when the calculation has no potential input of its own). An already-typed
+structure skips the step entirely.
 """
 
 from __future__ import annotations
 
 from aiida import orm
 from aiida.common import AttributeDict, NotExistentAttributeError
+from aiida.common.exceptions import InputValidationError
 from aiida.engine import (
     BaseRestartWorkChain,
     ProcessHandlerReport,
+    if_,
     process_handler,
     while_,
 )
 
+from aiida_lammps import typing as lammps_typing_module
 from aiida_lammps.calculations.base import LammpsBaseCalculation
 from aiida_lammps.parsers.utils import (
     last_write_data_name,
     restartfile_output_for,
     structure_output_for,
 )
+from aiida_lammps.typing import DEFAULT_FORCE_FIELD, TYPING_ARRAY
+from aiida_lammps.validation.presets import resolve_system
 
 
 class LammpsBaseWorkChain(BaseRestartWorkChain):
@@ -32,10 +45,29 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
     @classmethod
     def define(cls, spec):
         super().define(spec)
-        spec.expose_inputs(LammpsBaseCalculation, namespace="lammps")
+        # The calc's namespace-level validator (preset semantics incl. the
+        # ``requires_typed`` structure check) is deliberately NOT exposed: the
+        # workchain runs the typing step itself, so an untyped input structure
+        # must be accepted here and is fixed before the calculation sees it.
+        # The calculation re-runs the full validation on submission anyway.
+        spec.expose_inputs(
+            LammpsBaseCalculation,
+            namespace="lammps",
+            namespace_options={"validator": None},
+        )
         spec.expose_outputs(LammpsBaseCalculation)
+        spec.input(
+            "typing_force_field",
+            valid_type=orm.Str,
+            default=lambda: orm.Str(DEFAULT_FORCE_FIELD),
+            help="Force field passed as `force_field` to the 'lammps.typing' "
+            "calcfunction when the automatic typing step runs (the resolved "
+            "'lammps.system' preset requires a typed structure and the input "
+            "structure has no 'typing' array)",
+        )
         spec.outline(
             cls.setup,
+            if_(cls.should_type_structure)(cls.run_typing),
             while_(cls.should_run_process)(
                 cls.run_process,
                 cls.inspect_process,
@@ -54,6 +86,61 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
         self.ctx.inputs = AttributeDict(
             self.exposed_inputs(LammpsBaseCalculation, "lammps")
         )
+
+    def _resolved_system_preset(self):
+        """The preset resolved from the exposed ``lammps.system`` input, or None.
+
+        A ``system`` dict that fails to resolve is left to the calculation's
+        own input validation (which reports the precise preset error); the
+        typing step is simply not triggered for it.
+        """
+        system = self.ctx.inputs.get("system")
+        if system is None:
+            return None
+        try:
+            return resolve_system(system.get_dict())
+        except InputValidationError:
+            return None
+
+    def should_type_structure(self) -> bool:
+        """Whether the automatic typing step must run before the calculation.
+
+        True iff the resolved system preset declares ``requires_typed`` and the
+        exposed ``lammps.structure`` carries no ``typing`` named array.
+        """
+        preset = self._resolved_system_preset()
+        if preset is None or not preset.requires_typed:
+            return False
+        structure = self.ctx.inputs.get("structure")
+        if structure is None:
+            return False
+        return TYPING_ARRAY not in structure.get_arraynames()
+
+    def run_typing(self):
+        """Run the ``lammps.typing`` calcfunction and feed the calc inputs.
+
+        The typed ``structure`` output replaces ``lammps.structure``; the
+        ``potential`` output (the force-field file) becomes ``lammps.potential``
+        when the calculation has no potential input of its own.
+        """
+        structure = self.ctx.inputs.structure
+        force_field = self.inputs.typing_force_field
+        self.report(
+            "system preset requires a typed structure: running the "
+            f"'lammps.typing' calcfunction with force field {force_field.value!r}"
+        )
+        result = lammps_typing_module.lammps_typing(
+            structure=structure, force_field=force_field
+        )
+        typed_structure = result["structure"]
+        self.ctx.inputs.structure = typed_structure
+        potential = result.get("potential")
+        if potential is not None and self.ctx.inputs.get("potential") is None:
+            self.ctx.inputs.potential = potential
+            self.report(
+                "passing the lammps.typing 'potential' output as lammps.potential"
+            )
+        self.ctx.typed_structure = typed_structure
 
     def report_error_handled(self, calculation, action):
         self.report(
