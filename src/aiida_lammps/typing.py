@@ -137,8 +137,10 @@ DEFAULT_PAIR_STYLES = {
     "trappe": "lj/cut",
 }
 
-#: Charge-free families: no Coulomb term, plain LJ.
-_CHARGE_FREE_PREFIXES = ("trappe", "uff", "dreiding")
+#: Charge-free families: no Coulomb term, plain LJ. GAFF's bare XML (openmmforcefields)
+#: carries q=0 as well — AM1-BCC charges require AmberTools antechamber on top, i.e. a
+#: custom backend that can also report its own pair_style.
+_CHARGE_FREE_PREFIXES = ("trappe", "uff", "dreiding", "gaff")
 
 
 def _default_pair_style(ff_name: str) -> str:
