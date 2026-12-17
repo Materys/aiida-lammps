@@ -444,6 +444,16 @@ def test_foyer_oplsaa_ethanol_integration(aiida_profile):
     # OPLS-AA charges are conservative
     assert abs(float(charges.sum())) < 1e-6
     assert isinstance(result["potential"], LammpsPotentialData)
+    # the coeff file carries R-B torsions converted to charmm-style Fourier terms
+    # (weight 0.0: OPLS 1-4 scaling 0.5/0.5 is applied via special_bonds instead)
+    from aiida_lammps.typing import extract_coeff_sections
+
+    sections = extract_coeff_sections(result["potential"].read_bytes().decode())
+    assert sections["Dihedral Coeffs"], "OPLS R-B torsions must be exported"
+    assert all(line.split()[-1] == "0" for line in sections["Dihedral Coeffs"])
+    assert (
+        sections["Pair Coeffs"] and sections["Bond Coeffs"] and sections["Angle Coeffs"]
+    )
 
 
 def test_openmm_charmm36_ethanol_integration(aiida_profile):

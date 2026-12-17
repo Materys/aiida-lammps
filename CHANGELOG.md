@@ -22,6 +22,7 @@
   - OpenMM-direct typing keeps distinct atom types separate (`parmed.openmm.load_topology(..., condense_atom_types=False)`) and includes wildcard torsions that parmed flags as impropers;
   - data files are written with `Atom Type Labels` before `Masses` and `labelmap` after `read_data` (LAMMPS requirements).
   - Verified end-to-end against OpenMM: ethanol typed with `charmm36` run through the real calc helpers + LAMMPS reproduces the OpenMM `Context` potential energy to 4e-5 relative (168.182 vs 168.175 kcal/mol).
+  - Foyer/OPLS-AA R-B torsions (`rb_torsions`, c0..c5) are converted to charmm-style Fourier terms (`_rb_to_fourier`, verified against `openmm.RBTorsionForce`); the charmm-dihedral 1-4 weight is 1.0 only for CHARMM-family XMLs, 0.0 for amber/OPLS/OpenFF/GAFF (1-4 then comes from `special_bonds` in the pair style). Foyer oplsaa ethanol through the real calc helpers + LAMMPS: 153.315 vs 153.328 kcal/mol (rel diff 9e-5).
 
 
 - Fixing an issue in the documentation caused by the fact that the molecular dynamics module file was called md, causing a confusion on whether it was the file extension of the actual file name. Changes the name of the file `src/aiida_lammps/workflows/md.py` for `src/aiida_lammps/workflows/molecular_dynamics.py`

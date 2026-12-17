@@ -1002,11 +1002,13 @@ def _typed_terms_by_entry(typed, inference, derived, atoms) -> dict[str, list]:
     local = {a: k for k, a in enumerate(atoms)}
     # note: parmed flags CHARMM wildcard (X-CT-CT-X) torsions as improper=True, so
     # the dihedral term list must include ALL typed.dihedrals, not just the
-    # proper ones — matching is by canonical key against the derived entries anyway
+    # proper ones; Ryckaert-Bellemans torsions (all OPLS-AA torsions via Foyer)
+    # live in typed.rb_torsions — matching is by canonical key against the
+    # derived entries anyway
     term_lists = {
         "bonds": list(typed.bonds),
         "angles": list(typed.angles),
-        "dihedrals": list(typed.dihedrals),
+        "dihedrals": list(typed.dihedrals) + list(getattr(typed, "rb_torsions", [])),
         "impropers": list(typed.impropers),
     }
     out: dict[str, list] = {}
@@ -1026,9 +1028,42 @@ def _typed_terms_by_entry(typed, inference, derived, atoms) -> dict[str, list]:
     return out
 
 
+def _rb_to_fourier(rtype) -> list:
+    """Ryckaert-Bellemans coefficients -> periodic Fourier ``(phi_k, per, phase)`` terms.
+
+    parmed/openmm R-B form is ``E = sum_n c_n cos^n(psi)`` with ``psi = phi - 180``
+    (verified against ``openmm.RBTorsionForce``). Matching to the OPLS/CHARMM
+    Fourier form ``A (1 + cos(n phi - d))`` gives, per ``n``:
+    ``A1 = -c1 - 3/4 c3`` (d=0), ``A2 = -(c2 + c4)/2`` (d=180),
+    ``A3 = -c3/4`` (d=0), ``A4 = -c4/8`` (d=180).
+    """
+    from types import SimpleNamespace
+
+    c = [float(getattr(rtype, f"c{i}", 0.0) or 0.0) for i in range(6)]
+    out = []
+    for k_n, per, phase in (
+        (-c[1] - 0.75 * c[3], 1, 0.0),
+        (-0.5 * (c[2] + c[4]), 2, 180.0),
+        (-0.25 * c[3], 3, 0.0),
+        (-0.125 * c[4], 4, 180.0),
+    ):
+        if abs(k_n) > 1e-12:
+            out.append(SimpleNamespace(phi_k=k_n, per=per, phase=phase))
+    return out
+
+
 def _dihedral_term_params(term) -> list:
-    """Periodic Fourier parameters (``phi_k``-carrying types) of a parmed dihedral."""
-    types = term.type if isinstance(term.type, list) else [term.type]
+    """Periodic Fourier parameters of a parmed dihedral or R-B torsion.
+
+    Plain dihedrals carry ``phi_k`` types; ``rb_torsions`` (Ryckaert-Bellemans,
+    e.g. all OPLS-AA torsions via Foyer) carry ``c0..c5`` and are converted with
+    :func:`_rb_to_fourier`."""
+    ptype = getattr(term, "type", None)
+    if ptype is None:
+        return []
+    if hasattr(ptype, "c0"):  # RBTorsionType
+        return _rb_to_fourier(ptype)
+    types = ptype if isinstance(ptype, list) else [ptype]
     return [t for t in types if t is not None and hasattr(t, "phi_k")]
 
 
@@ -1129,12 +1164,17 @@ def _lj_per_particle(system, n: int) -> list[tuple[float, float, float]]:
 
 
 def _coeff_sections_from_typed(
-    typed, pair_lj, real_terms: dict | None = None
+    typed, pair_lj, real_terms: dict | None = None, dihedral_14_weight: float = 1.0
 ) -> dict[str, list[str]]:
     """Label-keyed LAMMPS coeff sections (LAMMPS ``real`` units) from a typed parmed
     Structure. ``pair_lj`` is a per-atom list of ``(charge, sigma[A], epsilon[kcal/mol])``.
     ``real_terms`` (from :func:`_typed_terms_by_entry`) restricts the bonded terms to the
     representative molecule's real derived entries; when None, all terms are used.
+    ``dihedral_14_weight`` is the charmm-dihedral weighting factor written on the
+    first Fourier term of each dihedral type: 1.0 for CHARMM-family force fields
+    (the dihedral style then re-adds the 1-4 nonbonded at full scale, matching the
+    XMLs' ``lj14scale=coulomb14scale=1.0``), 0.0 otherwise (the 1-4 terms are then
+    handled by the pair style via ``special_bonds`` — amber 0.5/0.8333, OPLS 0.5/0.5).
 
     - ``Pair Coeffs``: one ``label eps sigma`` entry per atom type (i != j cross terms
       come from ``pair_modify mix geometric`` at run time).
@@ -1160,7 +1200,8 @@ def _coeff_sections_from_typed(
         for kind, terms in {
             "bonds": list(typed.bonds),
             "angles": list(typed.angles),
-            "dihedrals": list(typed.dihedrals),
+            "dihedrals": list(typed.dihedrals)
+            + list(getattr(typed, "rb_torsions", [])),
             "impropers": list(typed.impropers),
         }.items()
     }
@@ -1246,7 +1287,7 @@ def _coeff_sections_from_typed(
         for term in terms:
             for t in _dihedral_term_params(term):
                 label = labels[li]
-                weight = 1.0 if li == 0 else 0.0
+                weight = dihedral_14_weight if li == 0 else 0.0
                 li += 1
                 dihedrals.setdefault(label, []).append(
                     f"{label} {float(t.phi_k):.10g} {int(round(t.per))} "
@@ -1350,7 +1391,10 @@ def _backend_foyer(
             for atom in typed.atoms
         ]
         real_terms = _typed_terms_by_entry(typed, inference, derived, atoms)
-        sections = _coeff_sections_from_typed(typed, pair_lj, real_terms)
+        # OPLS 1-4 scaling is 0.5/0.5 via special_bonds, not via the dihedral style
+        sections = _coeff_sections_from_typed(
+            typed, pair_lj, real_terms, dihedral_14_weight=0.0
+        )
         if sections:
             coeff_file = render_coeff_file(sections)
     bonded_types = _parmed_bonded_types(typed, inference, derived, atoms)
@@ -1644,7 +1688,9 @@ def _backend_gaff_bcc(
             ]
             derived = topology.derive_topology(inference.bonds, len(structure.sites))
             real_terms = _typed_terms_by_entry(struct, inference, derived, atoms)
-            sections = _coeff_sections_from_typed(struct, pair_lj, real_terms)
+            sections = _coeff_sections_from_typed(
+                struct, pair_lj, real_terms, dihedral_14_weight=0.0
+            )
             if sections:
                 coeff_file = render_coeff_file(sections)
         return ForceFieldResult(
@@ -1731,7 +1777,13 @@ def _backend_openmm(structure, atoms, inference, ff_spec: str) -> ForceFieldResu
     with contextlib.suppress(Exception):
         pair_lj = _lj_per_particle(system, topology_in.getNumAtoms())[:n_real]
         real_terms = _typed_terms_by_entry(typed, inference, derived, atoms)
-        sections = _coeff_sections_from_typed(typed, pair_lj, real_terms)
+        # CHARMM XMLs carry lj14scale=coulomb14scale=1.0 (1-4 re-added by the
+        # dihedral style at full weight); amber/lipid/water XMLs scale 1-4
+        # (0.5/0.8333) -> handled by special_bonds in the pair style instead
+        w14 = 1.0 if "charmm" in ff_spec.lower() else 0.0
+        sections = _coeff_sections_from_typed(
+            typed, pair_lj, real_terms, dihedral_14_weight=w14
+        )
         if sections:
             coeff_file = render_coeff_file(sections)
     bonded_types = _parmed_bonded_types(typed, inference, derived, atoms)
