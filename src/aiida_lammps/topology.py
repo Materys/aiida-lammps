@@ -174,10 +174,29 @@ def _positions(structure) -> np.ndarray:
     return np.asarray([site.position for site in structure.sites], dtype=np.float64)
 
 
-def _element_label(structure, atom_index: int) -> str:
-    kind = structure.get_kind(structure.sites[atom_index].kind_name)
+def _kind_label(kind) -> str:
+    """Element label of a kind (first symbol, or a parenthesized alloy list)."""
     symbols = tuple(kind.symbols)
     return symbols[0] if len(symbols) == 1 else "(" + ",".join(symbols) + ")"
+
+
+def _element_label(structure, atom_index: int) -> str:
+    kind = structure.get_kind(structure.sites[int(atom_index)].kind_name)
+    return _kind_label(kind)
+
+
+def _element_labels(structure) -> list[str]:
+    """Element label per atom index, with kind lookups cached per kind name."""
+    cache: dict[str, str] = {}
+    labels: list[str] = []
+    for site in structure.sites:
+        kind_name = site.kind_name
+        label = cache.get(kind_name)
+        if label is None:
+            label = _kind_label(structure.get_kind(kind_name))
+            cache[kind_name] = label
+        labels.append(label)
+    return labels
 
 
 # ---------------------------------------------------------------------------
@@ -185,18 +204,29 @@ def _element_label(structure, atom_index: int) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _minimum_image(cell: np.ndarray, pbc, displacement: np.ndarray) -> np.ndarray:
+def _minimum_image(
+    cell: np.ndarray,
+    pbc,
+    displacement: np.ndarray,
+    inv_cell: np.ndarray | None = None,
+) -> np.ndarray:
     """Apply the minimum-image convention to a Cartesian displacement.
 
     Only directions with ``pbc`` True are wrapped. ``cell`` rows are the
     lattice vectors (ASE/aiida convention: cartesian = frac @ cell).
+    ``inv_cell`` may be passed precomputed (``np.linalg.inv(cell)``) when many
+    displacements are wrapped against the same cell.
     """
     if not any(pbc):
         return displacement
     cell = np.asarray(cell, dtype=np.float64)
-    if abs(np.linalg.det(cell)) < 1e-12:
-        raise ValueError("cannot apply the minimum-image convention to a singular cell")
-    frac = displacement @ np.linalg.inv(cell)
+    if inv_cell is None:
+        if abs(np.linalg.det(cell)) < 1e-12:
+            raise ValueError(
+                "cannot apply the minimum-image convention to a singular cell"
+            )
+        inv_cell = np.linalg.inv(cell)
+    frac = displacement @ inv_cell
     for dim in range(3):
         if pbc[dim]:
             frac[dim] -= np.round(frac[dim])
@@ -235,14 +265,21 @@ def _unwrap(positions: np.ndarray, cell, pbc, components, bonds) -> np.ndarray:
     """Unwrap each component with the minimum-image convention along bonds."""
     unwrapped = positions.copy()
     cell_arr = np.asarray(cell, dtype=np.float64)
+    inv_cell = None
+    if any(pbc):
+        if abs(np.linalg.det(cell_arr)) < 1e-12:
+            raise ValueError(
+                "cannot apply the minimum-image convention to a singular cell"
+            )
+        inv_cell = np.linalg.inv(cell_arr)
+    # one adjacency pass over all bonds (bonded atoms always share a
+    # component, so the global adjacency never crosses components)
+    adjacency: list[list[int]] = [[] for _ in range(len(positions))]
+    for i, j in bonds:
+        i, j = int(i), int(j)
+        adjacency[i].append(j)
+        adjacency[j].append(i)
     for members in components:
-        member_set = {int(a) for a in members}
-        adjacency: dict[int, list[int]] = {int(a): [] for a in members}
-        for i, j in bonds:
-            i, j = int(i), int(j)
-            if i in member_set and j in member_set:
-                adjacency[i].append(j)
-                adjacency[j].append(i)
         root = int(members[0])
         visited = {root}
         stack = [root]
@@ -252,7 +289,7 @@ def _unwrap(positions: np.ndarray, cell, pbc, components, bonds) -> np.ndarray:
                 if child not in visited:
                     visited.add(child)
                     unwrapped[child] = unwrapped[parent] + _minimum_image(
-                        cell_arr, pbc, positions[child] - positions[parent]
+                        cell_arr, pbc, positions[child] - positions[parent], inv_cell
                     )
                     stack.append(child)
     return unwrapped
@@ -458,19 +495,62 @@ def _edge_label(order: float) -> str:
     return f"{order:g}"
 
 
-def _component_graph(
-    structure, inference: MoleculeInference, atoms
-) -> tuple[list[str], list[list[tuple[int, str]]]]:
-    """(element labels, adjacency with edge labels) of a component, local indices."""
-    atoms = [int(a) for a in atoms]
-    local = {a: k for k, a in enumerate(atoms)}
-    labels = [_element_label(structure, a) for a in atoms]
-    adjacency: list[list[tuple[int, str]]] = [[] for _ in atoms]
-    for (i, j), order in zip(inference.bonds, inference.bond_orders):
+def _global_adjacency(
+    bonds: np.ndarray, bond_orders: np.ndarray, n_atoms: int
+) -> list[list[tuple[int, str]]]:
+    """Adjacency with edge labels for ALL atoms, built in one pass over the bonds."""
+    adjacency: list[list[tuple[int, str]]] = [[] for _ in range(n_atoms)]
+    for (i, j), order in zip(bonds, bond_orders):
         i, j = int(i), int(j)
-        if i in local and j in local:
-            adjacency[local[i]].append((local[j], _edge_label(order)))
-            adjacency[local[j]].append((local[i], _edge_label(order)))
+        el = _edge_label(float(order))
+        adjacency[i].append((j, el))
+        adjacency[j].append((i, el))
+    return adjacency
+
+
+def _component_graphs(
+    structure, inference: MoleculeInference
+) -> list[tuple[list[str], list[list[tuple[int, str]]]]]:
+    """(labels, local adjacency) of every component, in component order.
+
+    Built in one pass over the bonds (O(N + M)) instead of one pass per
+    component (O(n_components * M)); bonded atoms always share a component,
+    so the global adjacency slices cleanly into per-component local graphs.
+    """
+    elabels = _element_labels(structure)
+    gadj = _global_adjacency(inference.bonds, inference.bond_orders, len(elabels))
+    graphs = []
+    for members in inference.components:
+        local = {int(a): k for k, a in enumerate(members)}
+        labels = [elabels[int(a)] for a in members]
+        adjacency = [[(local[b], el) for b, el in gadj[int(a)]] for a in members]
+        graphs.append((labels, adjacency))
+    return graphs
+
+
+def _component_graph(
+    structure,
+    inference: MoleculeInference,
+    atoms,
+    _gadj: list | None = None,
+    _elabels: list[str] | None = None,
+) -> tuple[list[str], list[list[tuple[int, str]]]]:
+    """(element labels, adjacency with edge labels) of a component, local indices.
+
+    ``_gadj``/``_elabels`` may pass a precomputed global adjacency / element
+    label list (see :func:`_global_adjacency` / :func:`_element_labels`) so
+    repeated calls over the same structure stay O(component edges) instead of
+    O(all bonds).
+    """
+    atoms = [int(a) for a in atoms]
+    if _gadj is None or _elabels is None:
+        _elabels = _element_labels(structure)
+        _gadj = _global_adjacency(
+            inference.bonds, inference.bond_orders, len(_elabels)
+        )
+    local = {a: k for k, a in enumerate(atoms)}
+    labels = [_elabels[a] for a in atoms]
+    adjacency = [[(local[b], el) for b, el in _gadj[a]] for a in atoms]
     return labels, adjacency
 
 
@@ -478,18 +558,8 @@ def _hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def wl_signature(structure, atoms, inference: MoleculeInference | None = None) -> str:
-    """Weisfeiler-Lehman canonical signature of a component.
-
-    Node labels start at the element symbol; each round recolors every node
-    with the hash of its own label plus the sorted multiset of
-    (edge label, neighbor label). The final signature hashes the sorted
-    multiset of final node labels together with the sorted bond multiset, so
-    it is invariant under relabeling of the atoms. ``atoms`` are global atom
-    indices of the component.
-    """
-    inference = inference or infer_molecules(structure)
-    labels, adjacency = _component_graph(structure, inference, atoms)
+def _wl_signature_from_graph(labels, adjacency) -> str:
+    """WL signature of a prebuilt component graph (see :func:`wl_signature`)."""
     current = list(labels)
     n = len(current)
     for _ in range(n):
@@ -511,6 +581,28 @@ def wl_signature(structure, atoms, inference: MoleculeInference | None = None) -
         if i < j
     )
     return _hash(",".join(sorted(current)) + "#" + ",".join(edge_multiset))
+
+
+def wl_signature(
+    structure,
+    atoms,
+    inference: MoleculeInference | None = None,
+    _graph: tuple | None = None,
+) -> str:
+    """Weisfeiler-Lehman canonical signature of a component.
+
+    Node labels start at the element symbol; each round recolors every node
+    with the hash of its own label plus the sorted multiset of
+    (edge label, neighbor label). The final signature hashes the sorted
+    multiset of final node labels together with the sorted bond multiset, so
+    it is invariant under relabeling of the atoms. ``atoms`` are global atom
+    indices of the component. ``_graph`` may pass a prebuilt
+    ``(labels, adjacency)`` component graph (see :func:`_component_graph`).
+    """
+    inference = inference or infer_molecules(structure)
+    if _graph is None:
+        _graph = _component_graph(structure, inference, atoms)
+    return _wl_signature_from_graph(*_graph)
 
 
 def _isomorphism(
@@ -584,20 +676,39 @@ def _isomorphism(
 
 
 def isomorphism_mapping(
-    structure, atoms_a, atoms_b, inference: MoleculeInference | None = None
+    structure,
+    atoms_a,
+    atoms_b,
+    inference: MoleculeInference | None = None,
+    _graph_a: tuple | None = None,
+    _graph_b: tuple | None = None,
 ) -> np.ndarray | None:
     """Atom-index mapping from component ``atoms_a`` to component ``atoms_b``.
 
     Returns an array ``m`` of length ``len(atoms_a)`` such that atom
     ``m[r]`` (in ``atoms_b``) corresponds to atom ``atoms_a[r]`` under a
     label- and bond-order-preserving graph isomorphism, or None if the two
-    components are not isomorphic.
+    components are not isomorphic. ``_graph_a``/``_graph_b`` may pass prebuilt
+    ``(labels, adjacency)`` component graphs (see :func:`_component_graph`).
     """
     inference = inference or infer_molecules(structure)
     atoms_a = [int(a) for a in atoms_a]
     atoms_b = [int(a) for a in atoms_b]
-    labels_a, adj_a = _component_graph(structure, inference, atoms_a)
-    labels_b, adj_b = _component_graph(structure, inference, atoms_b)
+    if _graph_a is None or _graph_b is None:
+        elabels = _element_labels(structure)
+        gadj = _global_adjacency(
+            inference.bonds, inference.bond_orders, len(elabels)
+        )
+        if _graph_a is None:
+            _graph_a = _component_graph(
+                structure, inference, atoms_a, _gadj=gadj, _elabels=elabels
+            )
+        if _graph_b is None:
+            _graph_b = _component_graph(
+                structure, inference, atoms_b, _gadj=gadj, _elabels=elabels
+            )
+    labels_a, adj_a = _graph_a
+    labels_b, adj_b = _graph_b
     local = _isomorphism(labels_a, adj_a, labels_b, adj_b)
     if local is None:
         return None
@@ -630,6 +741,13 @@ def group_molecules_by_similarity(
     signature_fn = signature_fn or wl_signature
     n_molecules = len(inference.components)
 
+    # With the default signature function, build every component graph once
+    # (O(N + M)) and reuse them for both the signatures and the isomorphism
+    # checks against the category representatives; a custom ``signature_fn``
+    # keeps the per-molecule path.
+    fast = signature_fn is wl_signature
+    graphs = _component_graphs(structure, inference) if fast else None
+
     category_ids = np.empty(n_molecules, dtype=np.int64)
     signatures: list[str] = []
     mappings: list[np.ndarray] = []
@@ -638,15 +756,28 @@ def group_molecules_by_similarity(
 
     for mol in range(n_molecules):
         atoms = inference.components[mol]
-        signature = signature_fn(structure, atoms, inference)
+        if fast:
+            signature = _wl_signature_from_graph(*graphs[mol])
+        else:
+            signature = signature_fn(structure, atoms, inference)
         signatures.append(signature)
         assigned = -1
         for cat, (cat_sig, rep) in enumerate(categories):
             if cat_sig != signature:
                 continue
-            mapping = isomorphism_mapping(
-                structure, inference.components[rep], atoms, inference
-            )
+            if fast:
+                local = _isomorphism(
+                    graphs[rep][0], graphs[rep][1], graphs[mol][0], graphs[mol][1]
+                )
+                mapping = (
+                    None
+                    if local is None
+                    else np.asarray([int(atoms[li]) for li in local], dtype=np.int64)
+                )
+            else:
+                mapping = isomorphism_mapping(
+                    structure, inference.components[rep], atoms, inference
+                )
             if mapping is not None:
                 assigned = cat
                 mappings.append(mapping)

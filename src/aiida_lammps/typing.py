@@ -612,11 +612,21 @@ def render_coeff_file(
 # ---------------------------------------------------------------------------
 
 
+def _kinds_by_name(structure) -> dict:
+    """``kind name -> Kind`` map, built in one pass (``structure.kinds`` and
+    ``structure.sites`` each rebuild their full list on every access, so
+    per-atom ``structure.get_kind(structure.sites[i]...)`` is O(N^2))."""
+    return {kind.name: kind for kind in structure.kinds}
+
+
+def _element_of(site, kind_by_name: dict) -> str:
+    """Element label of a site (first symbol, or a parenthesized alloy list)."""
+    return topology._kind_label(kind_by_name[site.kind_name])
+
+
 def _element(structure, atom_index: int) -> str:
     """Element label of an atom (first symbol, or a parenthesized alloy list)."""
-    kind = structure.get_kind(structure.sites[int(atom_index)].kind_name)
-    symbols = tuple(kind.symbols)
-    return symbols[0] if len(symbols) == 1 else "(" + ",".join(symbols) + ")"
+    return _element_of(structure.sites[int(atom_index)], _kinds_by_name(structure))
 
 
 def _norm_label(label: Any) -> Any:
@@ -734,8 +744,9 @@ def _copy_structure(structure: orm.StructureData) -> orm.StructureData:
     copy = orm.StructureData(cell=structure.cell, pbc=structure.pbc)
     for name in structure.get_arraynames():
         copy.set_array(name, np.array(structure.get_array(name), copy=True))
+    kind_by_name = _kinds_by_name(structure)
     for site in structure.sites:
-        kind = structure.get_kind(site.kind_name)
+        kind = kind_by_name[site.kind_name]
         copy.append_atom(
             position=list(site.position),
             symbols=list(kind.symbols),
@@ -760,16 +771,25 @@ def _build_typed_structure(
     typed = orm.StructureData(cell=structure.cell, pbc=structure.pbc)
     for name in structure.get_arraynames():
         typed.set_array(name, np.array(structure.get_array(name), copy=True))
+    kind_by_name = _kinds_by_name(structure)
+    # one kind name per (kind, type id): atoms sharing both get identical kind
+    # properties, so append_atom reuses the existing kind (identical-name kinds
+    # are merged, not duplicated)
+    name_by_key: dict[tuple[str, int], str] = {}
     used_names: set[str] = set()
     for i, site in enumerate(structure.sites):
-        kind = structure.get_kind(site.kind_name)
+        kind = kind_by_name[site.kind_name]
         type_id = int(typing[i])
-        name = f"{kind.name}_{type_id}"
-        suffix = 1
-        while name in used_names:  # paranoia: keep kind names unique
-            name = f"{kind.name}_{type_id}_{suffix}"
-            suffix += 1
-        used_names.add(name)
+        key = (kind.name, type_id)
+        name = name_by_key.get(key)
+        if name is None:
+            name = f"{kind.name}_{type_id}"
+            suffix = 1
+            while name in used_names:  # paranoia: keep kind names unique
+                name = f"{kind.name}_{type_id}_{suffix}"
+                suffix += 1
+            used_names.add(name)
+            name_by_key[key] = name
         properties = dict(getattr(kind, "properties", {}) or {})
         properties[KIND_LAMMPS_TYPE_KEY] = str(atom_labels[i])
         # potential_symbol stays the ELEMENT (species check); keep a user-set one
@@ -815,7 +835,7 @@ def _make_potential(
     node.base.attributes.set(KEY_PAIR_STYLE, pair_style or _default_pair_style(ff_name))
     node.base.attributes.set(
         KEY_SPECIES,
-        sorted({_element(structure, i) for i in range(len(structure.sites))}),
+        sorted(set(topology._element_labels(structure))),
     )
     node.base.attributes.set(KEY_MODEL_FAMILY, "forcefield")
     # carrier node for the FF file: the stored verdict is never trusted (the
@@ -919,7 +939,10 @@ def _typing_impl(
     }
 
     # one force-field call per similarity category, on the representative
-    for category in range(len(grouping.representatives)):
+    molecules_by_category: list[list[int]] = [[] for _ in grouping.representatives]
+    for molecule in range(n_molecules):
+        molecules_by_category[int(grouping.category_ids[molecule])].append(molecule)
+    for category, members in enumerate(molecules_by_category):
         rep = int(grouping.representatives[category])
         atoms = inference.components[rep]
         if category in water_categories:
@@ -946,9 +969,7 @@ def _typing_impl(
             coeff_file = result.coeff_file
         local_of = {int(a): r for r, a in enumerate(atoms)}
         # back-map the representative's per-atom results to every category member
-        for molecule in range(n_molecules):
-            if int(grouping.category_ids[molecule]) != category:
-                continue
+        for molecule in members:
             mapping = grouping.mappings[molecule]
             for r in range(len(atoms)):
                 atom = int(mapping[r])
@@ -988,7 +1009,8 @@ def _typing_impl(
     untyped = [i for i, label in enumerate(atom_labels) if label is None]
     if untyped:
         alternative = "opls-aa" if ff_name == "smirnoff" else "smirnoff"
-        named = ", ".join(f"{i} ({_element(structure, i)})" for i in untyped)
+        elabels = topology._element_labels(structure)
+        named = ", ".join(f"{i} ({elabels[i]})" for i in untyped)
         raise TypingError(
             f"force field {ff_name!r} could not type {len(untyped)} atom(s): {named}; "
             f"try the {alternative!r} force field instead, or supply your own 'typing' "
@@ -1162,9 +1184,11 @@ def _representative_parmed(structure, atoms, inference):
     local = {a: k for k, a in enumerate(atoms)}
     member = set(atoms)
     positions = np.asarray(inference.unwrapped_positions)[atoms]
+    sites = structure.sites
+    kind_by_name = _kinds_by_name(structure)
     struct = pmd.Structure()
     for a, pos in zip(atoms, positions):
-        symbol = _element(structure, a)
+        symbol = _element_of(sites[a], kind_by_name)
         try:
             atomic_number = int(AtomicNum[symbol])
         except KeyError:
@@ -1680,9 +1704,11 @@ def _representative_rdkit(structure, atoms, inference):
 
     atoms = [int(a) for a in atoms]
     local = {a: k for k, a in enumerate(atoms)}
+    sites = structure.sites
+    kind_by_name = _kinds_by_name(structure)
     rw_mol = Chem.RWMol()
     for a in atoms:
-        rw_mol.AddAtom(Chem.Atom(_element(structure, a)))
+        rw_mol.AddAtom(Chem.Atom(_element_of(sites[a], kind_by_name)))
     for (i, j), order in zip(inference.bonds, inference.bond_orders):
         i, j = int(i), int(j)
         if i in local and j in local:

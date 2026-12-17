@@ -116,9 +116,8 @@ def is_water_model(name: str) -> bool:
 
 def _elements(structure, atoms) -> list[str]:
     kind_by_name = {kind.name: kind for kind in structure.kinds}
-    return [
-        str(kind_by_name[structure.sites[int(a)].kind_name].symbols[0]) for a in atoms
-    ]
+    sites = structure.sites  # one access: the property rebuilds the list per call
+    return [str(kind_by_name[sites[int(a)].kind_name].symbols[0]) for a in atoms]
 
 
 def is_water_molecule(structure, atoms) -> bool:
@@ -198,22 +197,29 @@ def relabel_water_kinds(structure, model: WaterModel, mask: np.ndarray):
     for name in structure.get_arraynames():
         typed.set_array(name, np.array(structure.get_array(name), copy=True))
     used_names: set[str] = set()
+    name_by_key: dict[tuple[str, str], str] = {}
+    kind_by_name = {kind.name: kind for kind in structure.kinds}
     for i, site in enumerate(structure.sites):
-        kind = structure.get_kind(site.kind_name)
+        kind = kind_by_name[site.kind_name]
         properties = dict(getattr(kind, "properties", {}) or {})
         if mask[i]:
             element = str(kind.symbols[0])
             label = model.oxygen_label if element == "O" else model.hydrogen_label
-            name = f"{kind.name}_{label}"
-            suffix = 1
-            while name in used_names:
-                name = f"{kind.name}_{label}_{suffix}"
-                suffix += 1
+            key = (kind.name, label)
+            name = name_by_key.get(key)
+            if name is None:
+                name = f"{kind.name}_{label}"
+                suffix = 1
+                while name in used_names:  # paranoia: keep kind names unique
+                    name = f"{kind.name}_{label}_{suffix}"
+                    suffix += 1
+                used_names.add(name)
+                name_by_key[key] = name
             properties[KIND_LAMMPS_TYPE_KEY] = label
             properties.setdefault(KIND_POTENTIAL_SYMBOL_KEY, element)
         else:
             name = kind.name
-        used_names.add(name)
+            used_names.add(name)
         typed.append_atom(
             position=list(site.position),
             symbols=list(kind.symbols),
