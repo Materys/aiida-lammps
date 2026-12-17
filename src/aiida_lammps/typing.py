@@ -215,6 +215,14 @@ ForceFieldBackend = Callable[
 #: Injectable registry of force-field backends, name -> callable.
 FORCE_FIELD_BACKENDS: dict[str, ForceFieldBackend] = {}
 
+#: bundled-registry specs per name: ``name -> (engine_kind, spec)``; used to resolve
+#: ``"ff1+ff2"`` combination names (same engine kind only)
+_FORCE_FIELD_SPECS: dict[str, tuple[str, str]] = {}
+
+#: cache for resolved ``"ff1+ff2"`` combination backends (kept out of the public
+#: FORCE_FIELD_BACKENDS so the bundled registry stays static)
+_COMBINED_BACKENDS: dict[str, ForceFieldBackend] = {}
+
 
 def register_force_field(name: str, backend: ForceFieldBackend) -> None:
     """Register a force-field backend under ``name`` (replacing any existing one)."""
@@ -236,9 +244,9 @@ def _load_openff_force_field(ff_name: str):
     parameter file only on first use of a given name, then cached in-process."""
     from openff.toolkit import ForceField
 
-    if not ff_name.endswith(".offxml"):
-        ff_name = ff_name + ".offxml"
-    return ForceField(ff_name)
+    names = [p.strip() for p in ff_name.split(",")]
+    names = [n if n.endswith(".offxml") else n + ".offxml" for n in names]
+    return ForceField(names if len(names) > 1 else names[0])
 
 
 def _openmm_data_path(rel: str) -> str:
@@ -260,8 +268,9 @@ def _resolve_ff_files(ff_spec: str) -> list[str]:
     """Resolve a comma-separated force-field spec to concrete file paths / URLs.
 
     Each part is either ``openmm-data:<rel>`` (openmm's app-data dir),
-    ``ommff:<rel>`` (the openmmforcefields package's ``ffxml`` dir), a plain
-    path/URL, or a builtin engine name (kept as-is; only meaningful to the
+    ``ommff:<rel>`` (the openmmforcefields package's ``ffxml`` dir),
+    ``foyer-xml:<rel>`` (foyer's bundled ``forcefields/xml`` dir, e.g. oplsaa.xml),
+    a plain path/URL, or a builtin engine name (kept as-is; only meaningful to the
     engine that consumes it).
     """
     resolved = []
@@ -271,9 +280,64 @@ def _resolve_ff_files(ff_spec: str) -> list[str]:
             resolved.append(_openmm_data_path(part[len("openmm-data:") :]))
         elif part.startswith("ommff:"):
             resolved.append(_openmmforcefields_xml(part[len("ommff:") :]))
+        elif part.startswith("foyer-xml:"):
+            import importlib.resources
+
+            resolved.append(
+                str(
+                    importlib.resources.files("foyer")
+                    / "forcefields"
+                    / "xml"
+                    / part[len("foyer-xml:") :]
+                )
+            )
         else:
             resolved.append(part)
     return resolved
+
+
+def _normalize_14_scales(files: list[str]) -> list[str]:
+    """Make combined XMLs acceptable to ``openmm.app.ForceField``.
+
+    openmm requires all ``<NonbondedForce>`` tags to share the same
+    ``coulomb14scale``/``lj14scale``; combining e.g. OPLS (0.5/0.5) with a water
+    model (0/0) trips that check. Rewrite later tags to the first tag's scales
+    (water has no 1-4 pairs, so this is physically harmless) into temp copies."""
+    import os
+    import re
+    import tempfile
+
+    ref_tag = None
+    out: list[str] = []
+    tmpdir = tempfile.mkdtemp(prefix="aiida-lammps-ff-")
+    for path in files:
+        if path.startswith(("http://", "https://")) or not os.path.exists(path):
+            out.append(path)
+            continue
+        with open(path, encoding="utf8") as handle:
+            text = handle.read()
+        match = re.search(r"<NonbondedForce\b[^>]*>", text)
+        if match is None:
+            out.append(path)
+            continue
+        tag = match.group(0)
+        if ref_tag is None:
+            ref_tag = tag
+            out.append(path)
+            continue
+        if tag == ref_tag:
+            out.append(path)
+            continue
+        scales = dict(re.findall(r'(coulomb14scale|lj14scale)="([^"]+)"', ref_tag))
+        new_tag = tag
+        for key, value in scales.items():
+            new_tag = re.sub(rf'{key}="[^"]*"', f'{key}="{value}"', new_tag)
+        text = text.replace(tag, new_tag, 1)
+        new_path = os.path.join(tmpdir, os.path.basename(path))
+        with open(new_path, "w", encoding="utf8") as handle:
+            handle.write(text)
+        out.append(new_path)
+    return out
 
 
 @functools.lru_cache(maxsize=None)
@@ -304,7 +368,10 @@ def _load_openmm_force_field(ff_spec: str):
     paths; see :func:`_resolve_ff_files`)."""
     from openmm import app
 
-    return app.ForceField(*_resolve_ff_files(ff_spec))
+    files = _resolve_ff_files(ff_spec)
+    if len(files) > 1:
+        files = _normalize_14_scales(files)
+    return app.ForceField(*files)
 
 
 def get_force_field_backend(name: str) -> ForceFieldBackend:
@@ -325,6 +392,33 @@ def get_force_field_backend(name: str) -> ForceFieldBackend:
     """
     if name in FORCE_FIELD_BACKENDS:
         return FORCE_FIELD_BACKENDS[name]
+    if "+" in name and name in _COMBINED_BACKENDS:
+        return _COMBINED_BACKENDS[name]
+    if "+" in name:  # combination: "ff1+ff2+...", all parts same engine kind
+        parts = [p.strip() for p in name.split("+") if p.strip()]
+        unknown = [p for p in parts if p not in _FORCE_FIELD_SPECS]
+        if unknown or len(parts) < 2:
+            raise TypingError(
+                f"unknown force field {name!r}; registered force fields: "
+                f"{sorted(FORCE_FIELD_BACKENDS)}; register a custom one with "
+                "register_force_field(name, backend)"
+            )
+        kinds = {_FORCE_FIELD_SPECS[p][0] for p in parts}
+        if len(kinds) != 1:
+            raise TypingError(
+                f"cannot combine force fields {parts} of different engine kinds "
+                f"({sorted(kinds)}); combine within one engine (openmm / openff / foyer)"
+            )
+        kind = kinds.pop()
+        spec = ",".join(_FORCE_FIELD_SPECS[p][1] for p in parts)
+        maker = {
+            "openmm": _make_openmm_backend,
+            "openff": _make_openff_backend,
+            "foyer": _make_foyer_backend,
+        }[kind]
+        backend = maker(spec)
+        _COMBINED_BACKENDS[name] = backend  # cache, but keep the public registry static
+        return backend
     raise TypingError(
         f"unknown force field {name!r}; registered force fields: "
         f"{sorted(FORCE_FIELD_BACKENDS)}; register a custom one with "
@@ -1976,16 +2070,23 @@ def _make_gaff_bcc_backend(gaff_version: str, charge_method: str) -> ForceFieldB
 # OPLS-AA via Foyer (SMARTS-based OpenMM XML) — the default force field.
 register_force_field("opls-aa", _make_foyer_backend("oplsaa"))
 register_force_field("oplsaa", _make_foyer_backend("oplsaa"))
+_FORCE_FIELD_SPECS["opls-aa"] = ("foyer", "oplsaa")
+_FORCE_FIELD_SPECS["oplsaa"] = ("foyer", "oplsaa")
 
 # SMIRNOFF offxml via the OpenFF toolkit. 'smirnoff'/'sage' = latest stable Sage-line
 # offxml, 'parsley' = openff-1.5.1; versioned 'openff-<v>' names for the others.
 register_force_field("smirnoff", _make_openff_backend(DEFAULT_OPENFF_FORCE_FIELD))
 register_force_field("sage", _make_openff_backend(DEFAULT_OPENFF_FORCE_FIELD))
+_FORCE_FIELD_SPECS["smirnoff"] = ("openff", DEFAULT_OPENFF_FORCE_FIELD)
+_FORCE_FIELD_SPECS["sage"] = ("openff", DEFAULT_OPENFF_FORCE_FIELD)
 for _v in ("2.3.0", "2.2.1", "2.2.0", "2.1.0", "2.0.0"):
     register_force_field(f"openff-{_v}", _make_openff_backend(f"openff-{_v}"))
+    _FORCE_FIELD_SPECS[f"openff-{_v}"] = ("openff", f"openff-{_v}")
 # Parsley is OpenFF 1.3.0; openff-1.5.1 is not shipped by openff-forcefields
 register_force_field("parsley", _make_openff_backend("openff-1.3.0"))
 register_force_field("openff-1.3.0", _make_openff_backend("openff-1.3.0"))
+_FORCE_FIELD_SPECS["parsley"] = ("openff", "openff-1.3.0")
+_FORCE_FIELD_SPECS["openff-1.3.0"] = ("openff", "openff-1.3.0")
 
 # Template-based OpenMM XMLs typed DIRECTLY with openmm.app.ForceField (charges are
 # in the XML files; no AmberTools). Proteins, nucleic acids and small molecules
@@ -1997,15 +2098,27 @@ register_force_field(
         "openmm-data:amber19/protein.ff19SB.xml,openmm-data:amber19/tip3p.xml"
     ),
 )
+_FORCE_FIELD_SPECS["amber19"] = (
+    "openmm",
+    "openmm-data:amber19/protein.ff19SB.xml,openmm-data:amber19/tip3p.xml",
+)
 register_force_field(
     "amber14",
     _make_openmm_backend(
         "openmm-data:amber14/protein.ff14SB.xml,openmm-data:amber14/tip3p.xml"
     ),
 )
+_FORCE_FIELD_SPECS["amber14"] = (
+    "openmm",
+    "openmm-data:amber14/protein.ff14SB.xml,openmm-data:amber14/tip3p.xml",
+)
 register_force_field(
     "charmm36",
     _make_openmm_backend("openmm-data:charmm36.xml,openmm-data:charmm36/water.xml"),
+)
+_FORCE_FIELD_SPECS["charmm36"] = (
+    "openmm",
+    "openmm-data:charmm36.xml,openmm-data:charmm36/water.xml",
 )
 register_force_field(
     "charmm36-2024",
@@ -2013,19 +2126,56 @@ register_force_field(
         "openmm-data:charmm36_2024.xml,openmm-data:charmm36_2024/water.xml"
     ),
 )
+_FORCE_FIELD_SPECS["charmm36-2024"] = (
+    "openmm",
+    "openmm-data:charmm36_2024.xml,openmm-data:charmm36_2024/water.xml",
+)
 register_force_field(
     "lipid21",
     _make_openmm_backend("ommff:amber/lipid21.xml,openmm-data:amber19/tip3p.xml"),
 )
+_FORCE_FIELD_SPECS["lipid21"] = (
+    "openmm",
+    "ommff:amber/lipid21.xml,openmm-data:amber19/tip3p.xml",
+)
 register_force_field(
     "lipid17",
     _make_openmm_backend("ommff:amber/lipid17.xml,openmm-data:amber14/tip3p.xml"),
+)
+_FORCE_FIELD_SPECS["lipid17"] = (
+    "openmm",
+    "ommff:amber/lipid17.xml,openmm-data:amber14/tip3p.xml",
 )
 # standalone 3-point water models (4/5-point models like tip4pew/tip5p/opc are NOT
 # registered: their charge sits on a virtual site, which plain LAMMPS pair styles
 # cannot represent)
 for _w in ("tip3p", "spce"):
     register_force_field(_w, _make_openmm_backend(f"openmm-data:{_w}.xml"))
+    _FORCE_FIELD_SPECS[_w] = ("openmm", f"openmm-data:{_w}.xml")
+
+# pre-combined "organic FF + water model" force fields (openmm XMLs designed to
+# combine: amber protein files pair with any openmm 3-point water model; the 1-4
+# scale conflict between the XMLs is normalized in _normalize_14_scales). Note:
+# OPLS-AA + water is NOT offered — foyer's bundled oplsaa.xml is GROMACS
+# class-based (no SMARTS) and cannot merge with openmm template water XMLs; use
+# openff (bundles water) or amber for solvated organics, or register a custom
+# combo via register_force_field.
+register_force_field(
+    "amber19-spce",
+    _make_openmm_backend("openmm-data:amber19/protein.ff19SB.xml,openmm-data:spce.xml"),
+)
+_FORCE_FIELD_SPECS["amber19-spce"] = (
+    "openmm",
+    "openmm-data:amber19/protein.ff19SB.xml,openmm-data:spce.xml",
+)
+register_force_field(
+    "amber14-spce",
+    _make_openmm_backend("openmm-data:amber14/protein.ff14SB.xml,openmm-data:spce.xml"),
+)
+_FORCE_FIELD_SPECS["amber14-spce"] = (
+    "openmm",
+    "openmm-data:amber14/protein.ff14SB.xml,openmm-data:spce.xml",
+)
 # NOTE: amoeba2013/eef1/absinth in openmm's data dir are polarizable or implicit-solvent
 # FFs with no plain-LJ LAMMPS equivalent — deliberately NOT registered. Legacy AMBER
 # (amber03/10/99sb/99sbildn) and UFF/Dreiding are NOT registered: superseded by

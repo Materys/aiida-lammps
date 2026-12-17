@@ -856,6 +856,23 @@ def test_force_field_name_resolution_registered_names_only():
         get_force_field_backend("no-such-ff")
 
 
+def test_force_field_combination_plus_syntax():
+    """``"ff1+ff2"`` combines same-engine bundled force fields; mixed engines and
+    unknown parts are rejected. Pre-registered water combos exist."""
+    from aiida_lammps.typing import FORCE_FIELD_BACKENDS, get_force_field_backend
+
+    assert "amber19-spce" in FORCE_FIELD_BACKENDS
+    assert "amber14-spce" in FORCE_FIELD_BACKENDS
+    # resolves and caches a combined backend
+    backend = get_force_field_backend("amber19+spce")
+    assert callable(backend)
+    assert "amber19+spce" not in FORCE_FIELD_BACKENDS  # public registry stays static
+    with pytest.raises(TypingError, match="different engine kinds"):
+        get_force_field_backend("amber19+oplsaa")
+    with pytest.raises(TypingError, match="unknown force field"):
+        get_force_field_backend("amber19+nosuchff")
+
+
 def test_backends_are_lazy_engines_imported_only_on_use(monkeypatch):
     """Resolving a backend must not import the engine packages or parse parameter files."""
     import sys
@@ -910,6 +927,8 @@ def test_bundled_force_field_registry_static_and_lazy():
         "lipid21",
         "tip3p",
         "spce",
+        "amber19-spce",
+        "amber14-spce",
         "gaff2-bcc",
         "gaff2-resp",
     }

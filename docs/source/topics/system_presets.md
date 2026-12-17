@@ -91,7 +91,7 @@ potential = result["potential"] # LammpsPotentialData carrying the force-field f
   parameter files are imported/parsed lazily on first use of a name):
   - **OpenFF SMIRNOFF** (openff-toolkit; offxml files shipped by `openff-forcefields`):
     `"smirnoff"`/`"sage"` (default = latest stable Sage-line offxml, `openff-2.3.0`),
-    `"openff-2.3.0"`/`"2.2.1"`/`"2.2.0"`/`"2.1.0"`/`"2.0.0"`, `"parsley"`/`"openff-1.5.1"`.
+    `"openff-2.3.0"`/`"2.2.1"`/`"2.2.0"`/`"2.1.0"`/`"2.0.0"`, `"parsley"`/`"openff-1.3.0"` (Parsley; openff-1.5.1 is not shipped by openff-forcefields).
     SMIRNOFF charges are assigned via am1bcc — openff-toolkit >= 0.19 does this natively
     (openff-amber-ff-ports); older toolkits need AmberTools (`antechamber`) on PATH.
   - **Foyer** (SMARTS-based OpenMM XML): `"opls-aa"`/`"oplsaa"`.
@@ -102,9 +102,16 @@ potential = result["potential"] # LammpsPotentialData carrying the force-field f
     `UNK` template matches arbitrary small molecules by graph), `"charmm36-2024"`,
     `"lipid21"`, `"lipid17"`, and the standalone 3-point water models `"tip3p"`, `"spce"`
     (4/5-point models like tip4pew/tip5p/opc are NOT registered — their charge sits on a
-    virtual site, which plain LAMMPS pair styles cannot represent). Parameter files come
+    virtual site, which plain LAMMPS pair styles cannot represent), and the pre-combined
+    "organic FF + water" names `"amber19-spce"`, `"amber14-spce"`. Parameter files come
     from the installed `openmm` app-data dir and
     the `openmmforcefields` package (lipids).
+  - **Combination syntax**: `"ff1+ff2+..."` combines bundled names of the same engine
+    (e.g. `"amber19+spce"`, `"openff-2.3.0+..."`); mixed engines are rejected. OpenMM
+    XML lists get their conflicting `NonbondedForce` 1-4 scales normalized on load
+    (`_normalize_14_scales`). Note: OPLS-AA + water is not offered — foyer's bundled
+    `oplsaa.xml` is GROMACS class-based (no SMARTS) and cannot merge with openmm
+    template water XMLs; use openff (bundles water) or amber for solvated organics.
   - **AmberTools**: `"gaff2-bcc"`/`"gaff2-resp"` — GAFF2 WITH real charges via
     `antechamber`+`parmchk2` (conda package). This is the canonical GAFF charge model (more
     reliable for GAFF than the OpenFF route, which itself needs AmberTools for am1bcc);
