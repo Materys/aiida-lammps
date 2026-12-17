@@ -1634,13 +1634,45 @@ def _backend_foyer(
         ) from exc
     parmed_molecule, derived = _representative_parmed(structure, atoms, inference)
     force_field = _load_foyer_force_field(ff_spec)
+    # apply with the dihedral/improper asserts off so unparameterized torsions are
+    # reported below with their atom types instead of foyer's raw counts
+    # (OPLS defines no impropers by design, so untyped impropers are normal)
     try:
-        typed = force_field.apply(parmed_molecule)
+        typed = force_field.apply(
+            parmed_molecule, assert_dihedral_params=False, assert_improper_params=False
+        )
     except Exception as exc:
         raise TypingError(
             f"force field {ff_spec!r} (foyer) could not type the representative molecule "
-            f"(atoms {[int(a) for a in atoms]}): {exc}; try the 'smirnoff' force field instead"
+            f"(atoms {[int(a) for a in atoms]}): {exc}; try the 'smirnoff' or 'charmm36' "
+            "force field instead"
         ) from exc
+    # untyped proper torsions: terms left without a type, plus quartets foyer
+    # dropped entirely (it removes unparameterized dihedrals from the structure)
+    def _quartet(term) -> tuple:
+        idx = [int(a.idx) for a in _term_atoms(term)]
+        return tuple(sorted(idx[:2])) + tuple(sorted(idx[2:]))
+
+    before = {_quartet(d) for d in parmed_molecule.dihedrals}
+    typed_terms = list(typed.dihedrals) + list(getattr(typed, "rb_torsions", []))
+    after = {_quartet(d) for d in typed_terms}
+    untyped = {q for q in before - after}
+    untyped |= {_quartet(d) for d in typed_terms if getattr(d, "type", None) is None}
+    if untyped:
+        type_of = {
+            int(a.idx): str(getattr(a, "type", None) or "?") for a in typed.atoms
+        }
+        atom_list = [int(a) for a in atoms]
+        described = "; ".join(
+            "-".join(f"{atom_list[q[k]]}({type_of.get(q[k], '?')})" for k in range(4))
+            for q in sorted(untyped)
+        )
+        raise TypingError(
+            f"force field {ff_spec!r} (foyer) could not parameterize {len(untyped)} proper "
+            f"dihedral(s) of the representative molecule (atoms {atom_list}): {described}; "
+            "the force field defines no torsion for these atom-type combinations — try "
+            "'charmm36' (carbohydrate coverage) or 'smirnoff' instead"
+        )
     labels = [
         # parmed 4.x stores atom.type as a plain str; foyer <=0.7 set an AtomType
         # object — accept both
@@ -1872,7 +1904,11 @@ def _backend_openff_smirnoff(
             "profile running this calcfunction (the daemon profile for daemon workers)"
         ) from exc
     rdkit_mol = _representative_rdkit(structure, atoms, inference)
-    molecule = Molecule.from_rdkit(rdkit_mol, allow_undefined_stereo=True)
+    # hydrogens_are_explicit: the RWMol already carries every H (built from the
+    # bonds array), so from_rdkit must not add implicit ones
+    molecule = Molecule.from_rdkit(
+        rdkit_mol, allow_undefined_stereo=True, hydrogens_are_explicit=True
+    )
     force_field = _load_openff_force_field(ff_name)
     openff_topology = molecule.to_topology()
 
