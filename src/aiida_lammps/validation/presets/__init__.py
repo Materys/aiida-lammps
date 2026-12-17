@@ -43,6 +43,18 @@ from aiida_lammps.validation.validator import _normalize_commands
 #: Entry-point group third-party packages use to register system presets.
 ENTRY_POINT_GROUP = "aiida_lammps.system_presets"
 
+#: Commands LAMMPS accepts many times in one input script (besides ``fix``):
+#: coefficient lines for different type pairs/ids coexist.
+_MULTI_INSTANCE_COMMANDS = frozenset(
+    {
+        "pair_coeff",
+        "bond_coeff",
+        "angle_coeff",
+        "dihedral_coeff",
+        "improper_coeff",
+    }
+)
+
 #: Directory holding the bundled declarative preset table (``*.json``).
 PRESETS_DIR = Path(__file__).parent
 
@@ -63,6 +75,7 @@ _SPEC_KEYS = frozenset(
         "default_force_field",
         "command_injections",
         "validate",
+        "context_hook",
         "field_defaults",
     }
 )
@@ -98,6 +111,7 @@ class SystemPreset:
     default_force_field: str | None = None
     command_injections: tuple[CommandInjection, ...] = ()
     validate_hook: Callable[..., Any] | None = None
+    context_hook: Callable[..., Any] | None = None
     field_defaults: Mapping[str, Any] = field(default_factory=dict)
     source: str = "bundled"
 
@@ -183,22 +197,27 @@ class SystemPreset:
                 f"of field name to default value, got {field_defaults!r}"
             )
 
-        validate_hook = spec.get("validate")
-        if isinstance(validate_hook, str):
-            # bundled JSON presets reference the hook by dotted path
-            module_path, _, attr = validate_hook.rpartition(".")
-            try:
-                validate_hook = getattr(importlib.import_module(module_path), attr)
-            except (ImportError, AttributeError) as exc:
+        def _resolve_hook(key: str) -> Callable[..., Any] | None:
+            hook = spec.get(key)
+            if isinstance(hook, str):
+                # bundled JSON presets reference the hook by dotted path
+                module_path, _, attr = hook.rpartition(".")
+                try:
+                    hook = getattr(importlib.import_module(module_path), attr)
+                except (ImportError, AttributeError) as exc:
+                    raise ValidationError(
+                        f"System preset {name!r} ({source}): cannot resolve {key!r} dotted path "
+                        f"{hook!r}: {exc}"
+                    ) from exc
+            if hook is not None and not callable(hook):
                 raise ValidationError(
-                    f"System preset {name!r} ({source}): cannot resolve 'validate' dotted path "
-                    f"{validate_hook!r}: {exc}"
-                ) from exc
-        if validate_hook is not None and not callable(validate_hook):
-            raise ValidationError(
-                f"System preset {name!r} ({source}): 'validate' must be callable, a dotted "
-                f"path string, or null, got {validate_hook!r}"
-            )
+                    f"System preset {name!r} ({source}): {key!r} must be callable, a dotted "
+                    f"path string, or null, got {hook!r}"
+                )
+            return hook
+
+        validate_hook = _resolve_hook("validate")
+        context_hook = _resolve_hook("context_hook")
 
         return cls(
             name=name,
@@ -215,6 +234,7 @@ class SystemPreset:
             default_force_field=default_force_field,
             command_injections=tuple(injections),
             validate_hook=validate_hook,
+            context_hook=context_hook,
             field_defaults=dict(field_defaults),
             source=source,
         )
@@ -390,13 +410,16 @@ def augment_commands(
 
     - a user command with the same name and the same args -> injection skipped;
     - a user command with the same name but different args -> ``InputValidationError``;
-    - ``fix`` is special-cased: LAMMPS allows several ``fix`` commands with
-      distinct fix IDs, so for an injected ``fix`` only the fix ID (``args[0]``)
-      is compared -- a user ``fix`` with the same ID and same args skips the
-      injection, the same ID with different args is an ``InputValidationError``,
-      and any other fix ID coexists with the injected one (e.g. the rigid/CG
-      preset's ``fix aiida_rigid`` plus a user thermostat ``fix aiida_md all
-      nvt ...``);
+    - multi-instance commands (``fix`` and the ``*_coeff`` commands) are
+      special-cased, because LAMMPS allows many of them in one script:
+      ``fix`` compares only the fix ID (``args[0]``) -- same ID with same args
+      skips the injection, same ID with different args is an
+      ``InputValidationError``, any other fix ID coexists with the injected one
+      (e.g. the rigid/CG preset's ``fix aiida_rigid`` plus a user thermostat
+      ``fix aiida_md all nvt ...``); the ``*_coeff`` commands compare the whole
+      arg list -- an identical line skips the injection, any different coeff
+      line coexists (e.g. the ``rigid/water`` preset's water ``pair_coeff`` lines
+      plus user/solute coeff lines);
     - a user ``atom_style`` conflicting with the preset's declared ``atom_style``
       -> ``InputValidationError`` (same value is fine).
 
@@ -439,6 +462,13 @@ def augment_commands(
                     f"list already defines fix ID {fix_id!r} with different args "
                     f"{[e['args'] for e in same_id]} (conflict); remove one of them"
                 )
+            injected.append(entry)
+            continue
+        if injection.command in _MULTI_INSTANCE_COMMANDS:
+            # coeff lines are multi-instance in LAMMPS: an identical line skips
+            # the injection, any different coeff line coexists with it
+            if any(e["args"] == entry["args"] for e in existing):
+                continue
             injected.append(entry)
             continue
         if any(e["args"] == entry["args"] for e in existing):

@@ -146,8 +146,20 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
             "system preset requires a typed structure: running the "
             f"'lammps.typing' calcfunction with force field {force_field.value!r}"
         )
+        kwargs: dict = {}
+        preset = self._resolved_system_preset()
+        if preset is not None and "water_model" in preset.allowed_fields:
+            # water-aware presets (rigid/water): type water from the bundled
+            # model, the force field only sees the non-water categories
+            system = self.ctx.inputs["system"].get_dict()
+            kwargs["water_model"] = orm.Str(
+                system.get(
+                    "water_model",
+                    preset.field_defaults.get("water_model", "opls-tip3p"),
+                )
+            )
         result = lammps_typing_module.lammps_typing(
-            structure=structure, force_field=force_field
+            structure=structure, force_field=force_field, **kwargs
         )
         typed_structure = result["structure"]
         self.ctx.inputs.structure = typed_structure

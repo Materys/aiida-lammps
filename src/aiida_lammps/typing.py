@@ -94,19 +94,21 @@ added with :func:`register_force_field`.
 
 from __future__ import annotations
 
+import atexit
 from collections.abc import Callable, Mapping
 import contextlib
 from dataclasses import dataclass
 import functools
 import io
 import os
-from typing import Any
+from typing import Any, NamedTuple
 
 from aiida import orm
 from aiida.engine import calcfunction
 import numpy as np
 
 from aiida_lammps import topology
+from aiida_lammps import water as water_module
 from aiida_lammps.data.potential import (
     KEY_MODEL_FAMILY,
     KEY_PAIR_STYLE,
@@ -215,9 +217,16 @@ ForceFieldBackend = Callable[
 #: Injectable registry of force-field backends, name -> callable.
 FORCE_FIELD_BACKENDS: dict[str, ForceFieldBackend] = {}
 
-#: bundled-registry specs per name: ``name -> (engine_kind, spec)``; used to resolve
-#: ``"ff1+ff2"`` combination names (same engine kind only)
-_FORCE_FIELD_SPECS: dict[str, tuple[str, str]] = {}
+class ForceFieldSpec(NamedTuple):
+    """Bundled-registry entry of a combinable force field: engine kind + spec string."""
+
+    kind: str
+    spec: str
+
+
+#: bundled-registry specs per name; used to resolve ``"ff1+ff2"`` combination names
+#: (same engine kind only)
+_FORCE_FIELD_SPECS: dict[str, ForceFieldSpec] = {}
 
 #: cache for resolved ``"ff1+ff2"`` combination backends (kept out of the public
 #: FORCE_FIELD_BACKENDS so the bundled registry stays static)
@@ -296,44 +305,77 @@ def _resolve_ff_files(ff_spec: str) -> list[str]:
     return resolved
 
 
+#: temp dirs holding rewritten XML copies (removed at process exit; the returned
+#: paths must stay alive until the force field has been parsed)
+_TMP_FF_DIRS: list[str] = []
+
+
+def _tmp_ff_dir() -> str:
+    import tempfile
+
+    path = tempfile.mkdtemp(prefix="aiida-lammps-ff-")
+    _TMP_FF_DIRS.append(path)
+    return path
+
+
+def _cleanup_tmp_ff_dirs() -> None:
+    import shutil
+
+    for path in _TMP_FF_DIRS:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+atexit.register(_cleanup_tmp_ff_dirs)
+
+
 def _normalize_14_scales(files: list[str]) -> list[str]:
     """Make combined XMLs acceptable to ``openmm.app.ForceField``.
 
     openmm requires all ``<NonbondedForce>`` tags to share the same
-    ``coulomb14scale``/``lj14scale``; combining e.g. OPLS (0.5/0.5) with a water
-    model (0/0) trips that check. Rewrite later tags to the first tag's scales
-    (water has no 1-4 pairs, so this is physically harmless) into temp copies."""
-    import os
+    ``coulomb14scale``/``lj14scale``; combining e.g. a protein FF (0.5/0.5) with a
+    water model (0/0) trips that check. The reference tag is the first one whose
+    scales are NOT both zero — a water model must never become the reference:
+    water has no 1-4 pairs, so rewriting the water tag is physically harmless,
+    while rewriting the protein's scales to 0/0 would silently zero its 1-4
+    interactions. Files whose tag differs from the reference are rewritten into
+    temp copies."""
     import re
-    import tempfile
 
-    ref_tag = None
-    out: list[str] = []
-    tmpdir = tempfile.mkdtemp(prefix="aiida-lammps-ff-")
-    for path in files:
+    def _tag_of(path: str) -> str | None:
         if path.startswith(("http://", "https://")) or not os.path.exists(path):
+            return None
+        with open(path, encoding="utf8") as handle:
+            match = re.search(r"<NonbondedForce\b[^>]*>", handle.read())
+        return match.group(0) if match else None
+
+    tags = {path: _tag_of(path) for path in files}
+    ref_tag = None
+    for tag in tags.values():
+        if tag is None:
+            continue
+        scales = re.findall(r'(?:coulomb14scale|lj14scale)="([^"]+)"', tag)
+        if scales and any(float(v) != 0.0 for v in scales):
+            ref_tag = tag
+            break
+    if ref_tag is None:  # all-zero or no parseable tags: fall back to the first one
+        ref_tag = next((t for t in tags.values() if t is not None), None)
+    if ref_tag is None:
+        return list(files)
+
+    scales = dict(re.findall(r'(coulomb14scale|lj14scale)="([^"]+)"', ref_tag))
+    out: list[str] = []
+    for path in files:
+        tag = tags[path]
+        if tag is None or tag == ref_tag:
             out.append(path)
             continue
         with open(path, encoding="utf8") as handle:
             text = handle.read()
-        match = re.search(r"<NonbondedForce\b[^>]*>", text)
-        if match is None:
-            out.append(path)
-            continue
-        tag = match.group(0)
-        if ref_tag is None:
-            ref_tag = tag
-            out.append(path)
-            continue
-        if tag == ref_tag:
-            out.append(path)
-            continue
-        scales = dict(re.findall(r'(coulomb14scale|lj14scale)="([^"]+)"', ref_tag))
         new_tag = tag
         for key, value in scales.items():
             new_tag = re.sub(rf'{key}="[^"]*"', f'{key}="{value}"', new_tag)
         text = text.replace(tag, new_tag, 1)
-        new_path = os.path.join(tmpdir, os.path.basename(path))
+        new_path = os.path.join(_tmp_ff_dir(), os.path.basename(path))
         with open(new_path, "w", encoding="utf8") as handle:
             handle.write(text)
         out.append(new_path)
@@ -374,6 +416,51 @@ def _load_openmm_force_field(ff_spec: str):
     return app.ForceField(*files)
 
 
+#: Bundled standalone water-model names. Combining one of these with a force field
+#: that already bundles its own water XML (amber19/amber14/charmm36*/lipid*) drops
+#: the bundled water file, so the combination loads exactly one water model.
+_STANDALONE_WATER_MODELS = frozenset({"tip3p", "spce"})
+
+
+def _is_water_file(spec_part: str) -> bool:
+    """Whether a spec part points at a water-model XML (tip3p/spce/water)."""
+    base = spec_part.rsplit("/", 1)[-1].lower()
+    return "tip3p" in base or "spce" in base or "water" in base
+
+
+def _combined_spec(parts: list[str]) -> str:
+    """Build the comma-separated spec for a ``"ff1+ff2+..."`` combination.
+
+    Exactly one water model is kept: an explicitly requested standalone water model
+    (``tip3p``/``spce``) replaces the water XML bundled inside another part, and
+    duplicate files are removed while preserving order.
+    """
+    water_parts = [p for p in parts if p in _STANDALONE_WATER_MODELS]
+    if len(water_parts) > 1:
+        raise TypingError(
+            f"cannot combine multiple water models {water_parts} in one force field; "
+            "pick exactly one"
+        )
+    files: list[str] = []
+    for part in parts:
+        for f in (p.strip() for p in _FORCE_FIELD_SPECS[part].spec.split(",")):
+            if not f:
+                continue
+            if water_parts and part not in _STANDALONE_WATER_MODELS and _is_water_file(f):
+                continue  # the explicit water model replaces the bundled one
+            if f not in files:
+                files.append(f)
+    return ",".join(files)
+
+
+def _unknown_force_field_error(name: str) -> TypingError:
+    return TypingError(
+        f"unknown force field {name!r}; registered force fields: "
+        f"{sorted(FORCE_FIELD_BACKENDS)}; register a custom one with "
+        "register_force_field(name, backend)"
+    )
+
+
 def get_force_field_backend(name: str) -> ForceFieldBackend:
     """Return the backend registered under ``name``.
 
@@ -385,10 +472,17 @@ def get_force_field_backend(name: str) -> ForceFieldBackend:
     :func:`register_force_field`. There is deliberately no free-form
     ``prefix:<spec>`` syntax: register the exact name you want to use.
 
+    A name of the form ``"ff1+ff2+..."`` (not itself registered) is resolved as a
+    combination of bundled force fields of the SAME engine kind: the combined spec
+    is built by :func:`_combined_spec` (an explicit standalone water model replaces
+    the water bundled in another part, so exactly one water model is loaded) and the
+    resulting backend is cached in ``_COMBINED_BACKENDS``, keeping the public
+    registry static.
+
     Engine packages and parameter files are imported/parsed LAZILY, only when the
     resolved backend is actually called (and cached in-process afterwards).
 
-    :raises TypingError: if ``name`` is not registered.
+    :raises TypingError: if ``name`` is not registered (or not a valid combination).
     """
     if name in FORCE_FIELD_BACKENDS:
         return FORCE_FIELD_BACKENDS[name]
@@ -396,34 +490,39 @@ def get_force_field_backend(name: str) -> ForceFieldBackend:
         return _COMBINED_BACKENDS[name]
     if "+" in name:  # combination: "ff1+ff2+...", all parts same engine kind
         parts = [p.strip() for p in name.split("+") if p.strip()]
-        unknown = [p for p in parts if p not in _FORCE_FIELD_SPECS]
-        if unknown or len(parts) < 2:
+        unknown = [
+            p
+            for p in parts
+            if p not in _FORCE_FIELD_SPECS and p not in FORCE_FIELD_BACKENDS
+        ]
+        if unknown:
             raise TypingError(
-                f"unknown force field {name!r}; registered force fields: "
-                f"{sorted(FORCE_FIELD_BACKENDS)}; register a custom one with "
+                f"unknown force field part(s) {unknown} in combination {name!r}; "
+                f"combinable bundled force fields: {sorted(_FORCE_FIELD_SPECS)}; "
+                "register a custom one with register_force_field(name, backend)"
+            )
+        if len(parts) < 2:
+            raise _unknown_force_field_error(name)
+        not_combinable = [
+            p for p in parts if p in FORCE_FIELD_BACKENDS and p not in _FORCE_FIELD_SPECS
+        ]
+        if not_combinable:
+            raise TypingError(
+                f"force field(s) {not_combinable} are registered but not combinable "
+                "(no bundled spec); register a custom combination with "
                 "register_force_field(name, backend)"
             )
-        kinds = {_FORCE_FIELD_SPECS[p][0] for p in parts}
+        kinds = {_FORCE_FIELD_SPECS[p].kind for p in parts}
         if len(kinds) != 1:
             raise TypingError(
                 f"cannot combine force fields {parts} of different engine kinds "
                 f"({sorted(kinds)}); combine within one engine (openmm / openff / foyer)"
             )
         kind = kinds.pop()
-        spec = ",".join(_FORCE_FIELD_SPECS[p][1] for p in parts)
-        maker = {
-            "openmm": _make_openmm_backend,
-            "openff": _make_openff_backend,
-            "foyer": _make_foyer_backend,
-        }[kind]
-        backend = maker(spec)
+        backend = _BACKEND_MAKERS[kind](_combined_spec(parts))
         _COMBINED_BACKENDS[name] = backend  # cache, but keep the public registry static
         return backend
-    raise TypingError(
-        f"unknown force field {name!r}; registered force fields: "
-        f"{sorted(FORCE_FIELD_BACKENDS)}; register a custom one with "
-        "register_force_field(name, backend)"
-    )
+    raise _unknown_force_field_error(name)
 
 
 # ---------------------------------------------------------------------------
@@ -741,8 +840,28 @@ def _make_potential(
 # ---------------------------------------------------------------------------
 
 
-def _typing_impl(structure: orm.StructureData, ff_name: str) -> dict:
-    """Implementation of :func:`lammps_typing` (plain function, no process machinery)."""
+def _water_bonded_types(
+    model: water_module.WaterModel, inference, derived, atoms
+) -> dict[str, list]:
+    """Per-entry bonded type labels of a water representative: the model's bond /
+    angle labels (a 3-atom molecule has no dihedrals/impropers)."""
+    bonded: dict[str, list] = {}
+    for kind, label in (("bonds", model.bond_label), ("angles", model.angle_label)):
+        entries = representative_bonded_entries(inference, derived, kind, atoms)
+        bonded[kind] = [label] * len(entries)
+    return bonded
+
+
+def _typing_impl(
+    structure: orm.StructureData, ff_name: str, water_model: str | None = None
+) -> dict:
+    """Implementation of :func:`lammps_typing` (plain function, no process machinery).
+
+    When ``water_model`` is given, water molecule categories (H2O by similarity)
+    are typed from the bundled :data:`aiida_lammps.water.WATER_MODELS` table and
+    the force field is never asked to type them; all other categories go through
+    the ``ff_name`` backend as usual.
+    """
     backend = get_force_field_backend(ff_name)
 
     # presence of a 'typing' array prevents typing: pass through untouched
@@ -756,8 +875,22 @@ def _typing_impl(structure: orm.StructureData, ff_name: str) -> dict:
             "never inferred from coordinates"
         )
 
+    model = None
+    if water_model is not None:
+        if not water_module.is_water_model(water_model):
+            raise TypingError(
+                f"unknown water model {water_model!r}; available: "
+                f"{sorted(water_module.WATER_MODELS)}"
+            )
+        model = water_module.WATER_MODELS[water_model]
+
     inference = topology.infer_molecules(structure)
     grouping = topology.group_molecules_by_similarity(structure, inference)
+    water_categories = (
+        set(water_module.find_water_categories(structure, inference, grouping))
+        if model is not None
+        else set()
+    )
     n_atoms = len(structure.sites)
     n_molecules = len(inference.components)
 
@@ -789,9 +922,22 @@ def _typing_impl(structure: orm.StructureData, ff_name: str) -> dict:
     for category in range(len(grouping.representatives)):
         rep = int(grouping.representatives[category])
         atoms = inference.components[rep]
-        result = _normalize_result(
-            backend(structure, atoms, inference), len(atoms), ff_name
-        )
+        if category in water_categories:
+            # rigid water: typed from the bundled water model, the force field is
+            # never asked to type water (e.g. foyer's OPLS-AA XML cannot)
+            result = _normalize_result(
+                ForceFieldResult(
+                    atom_types=water_module.water_atom_labels(model, structure, atoms),
+                    charges=water_module.water_atom_charges(model, structure, atoms),
+                    bonded_types=_water_bonded_types(model, inference, derived, atoms),
+                ),
+                len(atoms),
+                str(water_model),
+            )
+        else:
+            result = _normalize_result(
+                backend(structure, atoms, inference), len(atoms), ff_name
+            )
         if not potential_file and result.potential_file:
             potential_file = result.potential_file
         if not pair_style and result.pair_style:
@@ -932,7 +1078,9 @@ def _typing_impl(structure: orm.StructureData, ff_name: str) -> dict:
 
 @calcfunction
 def lammps_typing(
-    structure: orm.StructureData, force_field: orm.Str = DEFAULT_FORCE_FIELD
+    structure: orm.StructureData,
+    force_field: orm.Str = DEFAULT_FORCE_FIELD,
+    water_model: orm.Str | None = None,
 ) -> dict:
     """Type a molecular structure with a force field, grouped by similarity.
 
@@ -944,6 +1092,12 @@ def lammps_typing(
         (``'opls-aa'`` via Foyer, ``'smirnoff'``/``openff-*`` via OpenFF,
         ``'amber19'``/``'charmm36'``/... via OpenMM directly, ``'gaff2-bcc'``
         via AmberTools).
+    :param water_model: optional name of a bundled rigid water model
+        (:data:`aiida_lammps.water.WATER_MODELS`: ``'opls-tip3p'`` (default of
+        the ``rigid/water`` preset), ``'tip3p'``, ``'spce'``). Water molecule
+        categories (H2O by topological similarity) are typed from this table
+        and the force field is never asked to type them; all other categories
+        use ``force_field``.
     :returns: ``{'structure': typed StructureData, 'potential':
         LammpsPotentialData with the force-field file}``; only ``'structure'``
         (a copy with the typing unchanged) when the input was already typed.
@@ -958,7 +1112,11 @@ def lammps_typing(
         atoms the force field cannot type (the error names the atoms and
         suggests the alternative force field).
     """
-    return _typing_impl(structure, force_field.value)
+    return _typing_impl(
+        structure,
+        force_field.value,
+        water_model=water_model.value if water_model is not None else None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2057,6 +2215,22 @@ def _make_gaff_bcc_backend(gaff_version: str, charge_method: str) -> ForceFieldB
     return backend
 
 
+#: engine kind -> backend factory for a spec string (shared by the bundled registry
+#: and "ff1+ff2" combination resolution)
+_BACKEND_MAKERS: dict[str, Callable[[str], ForceFieldBackend]] = {
+    "openmm": _make_openmm_backend,
+    "openff": _make_openff_backend,
+    "foyer": _make_foyer_backend,
+}
+
+
+def _register_bundled(name: str, kind: str, spec: str) -> None:
+    """Register a bundled force field and record its :class:`ForceFieldSpec` so the
+    name is also combinable via the ``"ff1+ff2"`` syntax."""
+    register_force_field(name, _BACKEND_MAKERS[kind](spec))
+    _FORCE_FIELD_SPECS[name] = ForceFieldSpec(kind=kind, spec=spec)
+
+
 # --- bundled force-field registry -------------------------------------------------
 # STATIC registry: every supported force field is registered under a fixed name —
 # there is no free-form 'prefix:<spec>' syntax (use register_force_field for custom
@@ -2068,90 +2242,52 @@ def _make_gaff_bcc_backend(gaff_version: str, charge_method: str) -> ForceFieldB
 # clear error at typing time.
 
 # OPLS-AA via Foyer (SMARTS-based OpenMM XML) — the default force field.
-register_force_field("opls-aa", _make_foyer_backend("oplsaa"))
-register_force_field("oplsaa", _make_foyer_backend("oplsaa"))
-_FORCE_FIELD_SPECS["opls-aa"] = ("foyer", "oplsaa")
-_FORCE_FIELD_SPECS["oplsaa"] = ("foyer", "oplsaa")
+_register_bundled("opls-aa", "foyer", "oplsaa")
+_register_bundled("oplsaa", "foyer", "oplsaa")
 
 # SMIRNOFF offxml via the OpenFF toolkit. 'smirnoff'/'sage' = latest stable Sage-line
-# offxml, 'parsley' = openff-1.5.1; versioned 'openff-<v>' names for the others.
-register_force_field("smirnoff", _make_openff_backend(DEFAULT_OPENFF_FORCE_FIELD))
-register_force_field("sage", _make_openff_backend(DEFAULT_OPENFF_FORCE_FIELD))
-_FORCE_FIELD_SPECS["smirnoff"] = ("openff", DEFAULT_OPENFF_FORCE_FIELD)
-_FORCE_FIELD_SPECS["sage"] = ("openff", DEFAULT_OPENFF_FORCE_FIELD)
+# offxml, 'parsley' = openff-1.3.0; versioned 'openff-<v>' names for the others.
+_register_bundled("smirnoff", "openff", DEFAULT_OPENFF_FORCE_FIELD)
+_register_bundled("sage", "openff", DEFAULT_OPENFF_FORCE_FIELD)
 for _v in ("2.3.0", "2.2.1", "2.2.0", "2.1.0", "2.0.0"):
-    register_force_field(f"openff-{_v}", _make_openff_backend(f"openff-{_v}"))
-    _FORCE_FIELD_SPECS[f"openff-{_v}"] = ("openff", f"openff-{_v}")
+    _register_bundled(f"openff-{_v}", "openff", f"openff-{_v}")
 # Parsley is OpenFF 1.3.0; openff-1.5.1 is not shipped by openff-forcefields
-register_force_field("parsley", _make_openff_backend("openff-1.3.0"))
-register_force_field("openff-1.3.0", _make_openff_backend("openff-1.3.0"))
-_FORCE_FIELD_SPECS["parsley"] = ("openff", "openff-1.3.0")
-_FORCE_FIELD_SPECS["openff-1.3.0"] = ("openff", "openff-1.3.0")
+_register_bundled("parsley", "openff", "openff-1.3.0")
+_register_bundled("openff-1.3.0", "openff", "openff-1.3.0")
 
 # Template-based OpenMM XMLs typed DIRECTLY with openmm.app.ForceField (charges are
 # in the XML files; no AmberTools). Proteins, nucleic acids and small molecules
 # (charmm36 bundles CGenFF's UNK, which matches arbitrary small molecules by graph),
 # lipids, and standalone water models.
-register_force_field(
+_register_bundled(
     "amber19",
-    _make_openmm_backend(
-        "openmm-data:amber19/protein.ff19SB.xml,openmm-data:amber19/tip3p.xml"
-    ),
-)
-_FORCE_FIELD_SPECS["amber19"] = (
     "openmm",
     "openmm-data:amber19/protein.ff19SB.xml,openmm-data:amber19/tip3p.xml",
 )
-register_force_field(
+_register_bundled(
     "amber14",
-    _make_openmm_backend(
-        "openmm-data:amber14/protein.ff14SB.xml,openmm-data:amber14/tip3p.xml"
-    ),
-)
-_FORCE_FIELD_SPECS["amber14"] = (
     "openmm",
     "openmm-data:amber14/protein.ff14SB.xml,openmm-data:amber14/tip3p.xml",
 )
-register_force_field(
-    "charmm36",
-    _make_openmm_backend("openmm-data:charmm36.xml,openmm-data:charmm36/water.xml"),
+_register_bundled(
+    "charmm36", "openmm", "openmm-data:charmm36.xml,openmm-data:charmm36/water.xml"
 )
-_FORCE_FIELD_SPECS["charmm36"] = (
-    "openmm",
-    "openmm-data:charmm36.xml,openmm-data:charmm36/water.xml",
-)
-register_force_field(
+_register_bundled(
     "charmm36-2024",
-    _make_openmm_backend(
-        "openmm-data:charmm36_2024.xml,openmm-data:charmm36_2024/water.xml"
-    ),
-)
-_FORCE_FIELD_SPECS["charmm36-2024"] = (
     "openmm",
     "openmm-data:charmm36_2024.xml,openmm-data:charmm36_2024/water.xml",
 )
-register_force_field(
-    "lipid21",
-    _make_openmm_backend("ommff:amber/lipid21.xml,openmm-data:amber19/tip3p.xml"),
+_register_bundled(
+    "lipid21", "openmm", "ommff:amber/lipid21.xml,openmm-data:amber19/tip3p.xml"
 )
-_FORCE_FIELD_SPECS["lipid21"] = (
-    "openmm",
-    "ommff:amber/lipid21.xml,openmm-data:amber19/tip3p.xml",
-)
-register_force_field(
-    "lipid17",
-    _make_openmm_backend("ommff:amber/lipid17.xml,openmm-data:amber14/tip3p.xml"),
-)
-_FORCE_FIELD_SPECS["lipid17"] = (
-    "openmm",
-    "ommff:amber/lipid17.xml,openmm-data:amber14/tip3p.xml",
+_register_bundled(
+    "lipid17", "openmm", "ommff:amber/lipid17.xml,openmm-data:amber14/tip3p.xml"
 )
 # standalone 3-point water models (4/5-point models like tip4pew/tip5p/opc are NOT
 # registered: their charge sits on a virtual site, which plain LAMMPS pair styles
 # cannot represent)
 for _w in ("tip3p", "spce"):
-    register_force_field(_w, _make_openmm_backend(f"openmm-data:{_w}.xml"))
-    _FORCE_FIELD_SPECS[_w] = ("openmm", f"openmm-data:{_w}.xml")
+    _register_bundled(_w, "openmm", f"openmm-data:{_w}.xml")
 
 # pre-combined "organic FF + water model" force fields (openmm XMLs designed to
 # combine: amber protein files pair with any openmm 3-point water model; the 1-4
@@ -2159,20 +2295,16 @@ for _w in ("tip3p", "spce"):
 # OPLS-AA + water is NOT offered — foyer's bundled oplsaa.xml is GROMACS
 # class-based (no SMARTS) and cannot merge with openmm template water XMLs; use
 # openff (bundles water) or amber for solvated organics, or register a custom
-# combo via register_force_field.
-register_force_field(
+# combo via register_force_field. Combining via "+" with an explicit standalone water
+# model (e.g. "amber19+spce") drops the bundled water XML, so exactly one water
+# model is loaded (see _combined_spec).
+_register_bundled(
     "amber19-spce",
-    _make_openmm_backend("openmm-data:amber19/protein.ff19SB.xml,openmm-data:spce.xml"),
-)
-_FORCE_FIELD_SPECS["amber19-spce"] = (
     "openmm",
     "openmm-data:amber19/protein.ff19SB.xml,openmm-data:spce.xml",
 )
-register_force_field(
+_register_bundled(
     "amber14-spce",
-    _make_openmm_backend("openmm-data:amber14/protein.ff14SB.xml,openmm-data:spce.xml"),
-)
-_FORCE_FIELD_SPECS["amber14-spce"] = (
     "openmm",
     "openmm-data:amber14/protein.ff14SB.xml,openmm-data:spce.xml",
 )
@@ -2184,6 +2316,6 @@ _FORCE_FIELD_SPECS["amber14-spce"] = (
 # GAFF2 with real charges via AmberTools antechamber (the canonical GAFF charge model —
 # more reliable for GAFF than the OpenFF route, which itself needs AmberTools for
 # am1bcc). The bare openmmforcefields GAFF XMLs carry no templates and are NOT
-# registered.
+# registered. GAFF2 is not combinable via "+" (no bundled XML spec).
 register_force_field("gaff2-bcc", _make_gaff_bcc_backend("gaff2", "bcc"))
 register_force_field("gaff2-resp", _make_gaff_bcc_backend("gaff2", "resp"))

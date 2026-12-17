@@ -16,7 +16,7 @@ Presets live in a registry with two sources:
 
 - **bundled presets**, a declarative JSON table in `aiida_lammps.validation.presets` (same style as the
   bundled versioned command schemas). Bundled today: `atomic`, `mlip`, `reactive`, `forcefield`,
-  `rigid/CG`. (`hybrid` is deferred — see [limitations](#limitations).)
+  `rigid/CG`, `rigid/water`. (`hybrid` is deferred — see [limitations](#limitations).)
 - **entry points** in the `aiida_lammps.system_presets` group, so third parties can register custom
   presets with a declarative spec (required/optional fields, `atom_style`, pair-style allow/deny lists,
   `requires_bonds` / `requires_typed` flags, command injections, and a `validate` hook) without
@@ -36,9 +36,12 @@ conflict (`InputValidationError`); the same value means the injection is skipped
 
 ## The `system` input fields
 
-- `preset` (required): the preset name, e.g. `"atomic"`, `"forcefield"`, `"rigid/CG"`.
+- `preset` (required): the preset name, e.g. `"atomic"`, `"forcefield"`, `"rigid/CG"`, `"rigid/water"`.
 - per-preset optional fields, e.g. `special_bonds` for `forcefield` (default `"charmm"`, `"amber"` also
-  valid) and `constraints` for `rigid/CG` (default `["all"]`).
+  valid) and `constraints` for `rigid/CG` (default `["all"]`); for `rigid/water`: `water_model`
+  (default `"opls-tip3p"`; `"tip3p"`/`"spce"` also bundled), `special_bonds` (default `"amber"` =
+  `lj/coul 0.0 0.0 0.5`) and `constraints` (default: the water molecule groups only, so the solute
+  stays flexible).
 
 ## The StructureData array contract
 
@@ -82,6 +85,11 @@ from aiida_lammps.typing import lammps_typing
 result = lammps_typing(structure=structure, force_field=orm.Str("opls-aa"))
 typed = result["structure"]     # new StructureData: typing/charges/molecule_ids + topology arrays
 potential = result["potential"] # LammpsPotentialData carrying the force-field file / coeff file
+
+# optional: type water (H2O similarity categories) from a bundled rigid model instead of
+# the force field (used by the 'rigid/water' preset; the base workchain passes it automatically)
+result = lammps_typing(structure=structure, force_field=orm.Str("opls-aa"),
+                       water_model=orm.Str("opls-tip3p"))  # or "tip3p" / "spce"
 ```
 
 - inputs: a `StructureData` with a `bonds` array (required) and a `force_field` name (default
@@ -107,9 +115,14 @@ potential = result["potential"] # LammpsPotentialData carrying the force-field f
     from the installed `openmm` app-data dir and
     the `openmmforcefields` package (lipids).
   - **Combination syntax**: `"ff1+ff2+..."` combines bundled names of the same engine
-    (e.g. `"amber19+spce"`, `"openff-2.3.0+..."`); mixed engines are rejected. OpenMM
-    XML lists get their conflicting `NonbondedForce` 1-4 scales normalized on load
-    (`_normalize_14_scales`). Note: OPLS-AA + water is not offered — foyer's bundled
+    (e.g. `"amber19+spce"`, `"openff-2.3.0+..."`); mixed engines are rejected. An
+    explicit standalone water model (`tip3p`/`spce`) in a combination replaces the
+    water XML bundled in another part (e.g. `"amber19+spce"` loads ff19SB + SPC/E,
+    not ff19SB + TIP3P + SPC/E), so exactly one water model is loaded; combining two
+    water models is an error. OpenMM XML lists get their conflicting
+    `NonbondedForce` 1-4 scales normalized on load (`_normalize_14_scales`, anchored
+    on the non-water scales so a water-first order cannot zero the protein's 1-4
+    interactions). Note: OPLS-AA + water is not offered — foyer's bundled
     `oplsaa.xml` is GROMACS class-based (no SMARTS) and cannot merge with openmm
     template water XMLs; use openff (bundles water) or amber for solvated organics.
   - **AmberTools**: `"gaff2-bcc"`/`"gaff2-resp"` — GAFF2 WITH real charges via
@@ -196,6 +209,7 @@ package is missing. For profiles without the extra, the alternative is to run ty
 | `reactive` | optional (ignored — `atom_style charge` has no topology) | ReaxFF: control file (`potential_control`) + ffield (`potential`), two files |
 | `forcefield` | **required** | classical force field with built-in charges (OPLS-AA / SMIRNOFF / AMBER / CHARMM / GAFF2-bcc / water models), e.g. produced by `lammps.typing`; MLIP rejected |
 | `rigid/CG` | **required** (molecule inference) | any pair potential (LAMMPS-offered OK), plus the `constraints` field |
+| `rigid/water` | **required** | coul/long-capable LJ pair style (`lj/cut/coul/long`/`lj/coul/long`), no potential file needed — water coeffs are injected inline; MLIP rejected. Requires a typed structure whose water kinds carry the water-model labels (via `lammps.typing(water_model=...)`) |
 | `hybrid` | required (per-region assignment) | per-region potentials — **deferred, not implemented** |
 
 `forcefield` additionally requires a typed structure (`typing` array); run `lammps.typing` first (the
@@ -219,6 +233,18 @@ Per-preset notes:
   are a typing concern only — the injected `fix ... rigid molecule` does **not** use them: with
   `bodystyle molecule`, LAMMPS groups atoms by their **molecule ID** (inferred from `bonds`), so
   every molecule in a `constraints` group is one rigid body regardless of similarity categories.
+- **`rigid/water`** is the LAMMPS-native way to run a classical solute (e.g. OPLS-AA) with rigid
+  3-point water, following the official LAMMPS TIP3P how-to: there is no force-field file for the
+  water — the preset injects `pair_coeff`/`bond_coeff`/`angle_coeff` lines with the bundled
+  parameters (units real) and the charges/geometry land in the q column and Bonds/Angles sections
+  of `structure.dat`. `bond_style`/`angle_style` stay `harmonic` (not the how-to's `zero`): the
+  solute needs real bonded coeffs, `fix rigid` suppresses the water's internal forces anyway, and
+  the coeff lines must exist regardless. Water molecules are detected by topological similarity
+  (H2O category), never by element alone, and are typed from `aiida_lammps.water.WATER_MODELS`
+  via `lammps_typing(water_model=...)` — the force field is never asked to type them (foyer's
+  OPLS-AA XML cannot merge with water XMLs anyway). The preset declares a `context_hook`
+  (`_water_hooks.water_context`) that supplies the injection context keys (`water_type_O`, ...);
+  `context_hook` is a generic registry key any preset may declare.
 
 ## Limitations
 

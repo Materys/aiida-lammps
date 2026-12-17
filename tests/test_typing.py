@@ -218,6 +218,66 @@ def test_mixed_box_calls_backend_once_per_category(aiida_profile, stub_backend):
     assert typing[3:].tolist() == list(range(4, 13))
 
 
+def test_typing_with_water_model_skips_ff_for_water(aiida_profile, stub_backend):
+    """water_model: water categories are typed from the bundled water model and the
+    force-field backend is only called for the non-water categories."""
+    atoms = water_atoms([1.0, 1.0, 1.0]) + ethanol_atoms([5.0, 5.0, 5.0])
+    bonds = water_bonds(0) + ethanol_bonds(3)
+    structure = make_structure(atoms, bonds=bonds)
+
+    result = lammps_typing(
+        structure=structure, force_field=orm.Str("opls-aa"), water_model=orm.Str("tip3p")
+    )
+
+    # the backend saw only the ethanol category
+    assert len(stub_backend.calls) == 1
+    assert sorted(stub_backend.calls[0]) == list(range(3, 12))
+
+    typed = result["structure"]
+    labels = [
+        typed.get_kind(typed.sites[i].kind_name).properties["lammps_type"]
+        for i in range(12)
+    ]
+    assert labels[:3] == ["tip3p_O", "tip3p_H", "tip3p_H"]
+    charges = typed.get_array("charges")
+    assert np.allclose(charges[:3], [-0.834, 0.417, 0.417])
+    # ethanol atoms still typed by the (stub) force field
+    assert labels[3] == "C0"
+    assert typed.get_array("molecule_ids").tolist() == [1] * 3 + [2] * 9
+
+
+def test_typing_pure_water_box_needs_no_backend(aiida_profile, stub_backend):
+    """A water-only box with water_model never calls the force-field backend."""
+    atoms = water_atoms([1.0, 1.0, 1.0]) + water_atoms([5.0, 5.0, 5.0])
+    bonds = water_bonds(0) + water_bonds(3)
+    structure = make_structure(atoms, bonds=bonds)
+
+    result = lammps_typing(
+        structure=structure, force_field=orm.Str("opls-aa"), water_model=orm.Str("spce")
+    )
+
+    assert stub_backend.calls == []
+    typed = result["structure"]
+    labels = [
+        typed.get_kind(typed.sites[i].kind_name).properties["lammps_type"]
+        for i in range(6)
+    ]
+    assert labels == ["spce_O", "spce_H", "spce_H"] * 2
+    assert np.allclose(
+        typed.get_array("charges"), [-0.8476, 0.4238, 0.4238] * 2
+    )
+
+
+def test_typing_unknown_water_model_raises(aiida_profile, stub_backend):
+    structure = make_structure(water_atoms([1.0, 1.0, 1.0]), bonds=water_bonds(0))
+    with pytest.raises(TypingError, match="unknown water model 'tip4p'"):
+        lammps_typing(
+            structure=structure,
+            force_field=orm.Str("opls-aa"),
+            water_model=orm.Str("tip4p"),
+        )
+
+
 def test_default_force_field_is_opls_aa(aiida_profile, stub_backend):
     atoms, bonds = chain_box(1, 4)
     structure = make_structure(atoms, bonds=bonds)
@@ -871,6 +931,76 @@ def test_force_field_combination_plus_syntax():
         get_force_field_backend("amber19+oplsaa")
     with pytest.raises(TypingError, match="unknown force field"):
         get_force_field_backend("amber19+nosuchff")
+
+
+def test_combination_error_messages_name_the_part():
+    """The combination error names the offending part, and registered-but-not-
+    combinable names (gaff2-*) get their own message instead of 'unknown'."""
+    from aiida_lammps.typing import get_force_field_backend
+
+    with pytest.raises(TypingError, match=r"unknown force field part\(s\) \['nosuchff'\]"):
+        get_force_field_backend("amber19+nosuchff")
+    with pytest.raises(TypingError, match=r"\['gaff2-bcc'\] are registered but not combinable"):
+        get_force_field_backend("gaff2-bcc+spce")
+
+
+def test_combined_spec_loads_exactly_one_water_model():
+    """An explicit standalone water model replaces the water XML bundled in another
+    part ('amber19+spce' must not load tip3p.xml AND spce.xml); duplicate files are
+    deduplicated."""
+    from aiida_lammps.typing import TypingError, _combined_spec
+
+    assert _combined_spec(["amber19", "spce"]) == (
+        "openmm-data:amber19/protein.ff19SB.xml,openmm-data:spce.xml"
+    )
+    assert _combined_spec(["spce", "amber19"]) == (
+        "openmm-data:spce.xml,openmm-data:amber19/protein.ff19SB.xml"
+    )
+    assert _combined_spec(["amber19", "lipid21"]) == (
+        "openmm-data:amber19/protein.ff19SB.xml,"
+        "openmm-data:amber19/tip3p.xml,"
+        "ommff:amber/lipid21.xml"
+    )
+    with pytest.raises(TypingError, match="multiple water models"):
+        _combined_spec(["tip3p", "spce"])
+
+
+def test_normalize_14_scales_water_first_keeps_protein_scales(tmp_path):
+    """Regression: the reference tag must never be a water model's 0.0/0.0 — a
+    water-first combination must not rewrite the protein's 1-4 scales to zero."""
+    from aiida_lammps.typing import _normalize_14_scales
+
+    def _xml(coulomb, lj):
+        return (
+            f'<ForceField><NonbondedForce coulomb14scale="{coulomb}" lj14scale="{lj}">'
+            "</NonbondedForce></ForceField>\n"
+        )
+
+    water = tmp_path / "water.xml"
+    water.write_text(_xml("0.0", "0.0"))
+    protein = tmp_path / "protein.xml"
+    protein.write_text(_xml("0.5", "0.5"))
+
+    for files in ([str(water), str(protein)], [str(protein), str(water)]):
+        out = _normalize_14_scales(files)
+        # the protein file itself is never rewritten, in either order
+        assert str(protein) in out
+        # every output tag carries the protein's non-zero 0.5/0.5 scales
+        for path in out:
+            with open(path, encoding="utf8") as handle:
+                text = handle.read()
+            assert 'coulomb14scale="0.5"' in text, path
+            assert 'lj14scale="0.5"' in text, path
+
+
+def test_resolve_ff_files_plain_parts_passthrough():
+    from aiida_lammps.typing import _resolve_ff_files
+
+    assert _resolve_ff_files("a.xml, b.xml ,http://x/y.xml") == [
+        "a.xml",
+        "b.xml",
+        "http://x/y.xml",
+    ]
 
 
 def test_backends_are_lazy_engines_imported_only_on_use(monkeypatch):

@@ -749,3 +749,64 @@ def test_bare_base_calculation_untyped_structure_error_names_lammps_typing(
     monkeypatch.undo()  # real registry restored: requires_typed is back on
     with pytest.raises(InputValidationError, match=r"lammps\.typing"):
         process.prepare_for_submission(SandboxFolder())
+
+
+WATER_RIGID_COMMANDS = [
+    {"command": "units", "args": ["real"]},
+    {"command": "boundary", "args": ["p", "p", "p"]},
+    {"command": "pair_style", "args": ["lj/cut/coul/long", "10.0"]},
+    {"command": "run", "args": ["10"]},
+]
+
+
+def test_base_workchain_rigid_water_passes_water_model_to_typing(
+    aiida_profile, lammps_code, stub_force_field, stub_calc, monkeypatch
+):
+    """rigid/water preset + untyped water box -> the typing calcfunction gets
+    water_model (default 'opls-tip3p'), water is typed from the bundled model
+    and the force-field backend is never called."""
+    monkeypatch.setitem(FORCE_FIELD_BACKENDS, "opls-aa", stub_force_field)
+    structure = _water_structure(typed=False)
+    inputs = _wc_inputs(
+        lammps_code,
+        structure,
+        WATER_RIGID_COMMANDS,
+        system={"preset": "rigid/water"},
+    )
+    _outputs, node = run_get_node(LammpsBaseWorkChain, **inputs)
+    assert node.is_finished_ok, getattr(node, "exit_message", None)
+    calcfunctions = _calcfunctions_of(node)
+    assert len(calcfunctions) == 1
+    assert calcfunctions[0].inputs.force_field.value == "opls-aa"
+    assert calcfunctions[0].inputs.water_model.value == "opls-tip3p"
+    # the FF backend saw nothing: the box is pure water
+    assert stub_force_field.calls == []
+    # the calculation received the water-typed structure
+    assert len(stub_calc.recorded) == 1
+    typed = stub_calc.recorded[0].structure
+    labels = [
+        typed.get_kind(typed.sites[i].kind_name).properties.get("lammps_type")
+        for i in range(len(typed.sites))
+    ]
+    assert labels == ["opls-tip3p_O", "opls-tip3p_H", "opls-tip3p_H"]
+    assert np.allclose(typed.get_array("charges"), [-0.834, 0.417, 0.417])
+
+
+def test_base_workchain_rigid_water_custom_water_model(
+    aiida_profile, lammps_code, stub_force_field, stub_calc, monkeypatch
+):
+    """An explicit system water_model field is forwarded to the typing step."""
+    monkeypatch.setitem(FORCE_FIELD_BACKENDS, "opls-aa", stub_force_field)
+    structure = _water_structure(typed=False)
+    inputs = _wc_inputs(
+        lammps_code,
+        structure,
+        WATER_RIGID_COMMANDS,
+        system={"preset": "rigid/water", "water_model": "spce"},
+    )
+    _outputs, node = run_get_node(LammpsBaseWorkChain, **inputs)
+    assert node.is_finished_ok, getattr(node, "exit_message", None)
+    calcfunctions = _calcfunctions_of(node)
+    assert calcfunctions[0].inputs.water_model.value == "spce"
+    typed = stub_calc.recorded[0].structure
+    assert np.allclose(typed.get_array("charges"), [-0.8476, 0.4238, 0.4238])

@@ -108,6 +108,20 @@ def _base_context(potential: Any = None, structure: Any = None) -> dict[str, Any
     return context
 
 
+def _apply_context_hook(preset, system, context, structure, potential) -> None:
+    """Extend the injection context with the preset's ``context_hook``.
+
+    The hook signature is ``hook(preset, system, structure, potential) -> dict``;
+    its keys are added with setdefault semantics, so explicit ``system`` fields
+    (flattened to ``system_<field>`` keys by :func:`_system_context_fields`) and
+    ``field_defaults`` always win over hook-provided values.
+    """
+    if preset.context_hook is None:
+        return
+    for key, value in preset.context_hook(preset, system, structure, potential).items():
+        context.setdefault(key, value)
+
+
 def _check_requires_ports(preset, inputs) -> None:
     """Enforce the preset's declarative ``requires_ports``: every listed input
     port must be present in ``inputs``.
@@ -403,6 +417,9 @@ class LammpsBaseCalculation(CalcJob):
             if preset is not None:
                 _check_requires_ports(preset, value)
                 context.update(field_default_context(preset, system))
+                _apply_context_hook(
+                    preset, system, context, value.get("structure"), potential
+                )
             commands = parameters.get("commands")
             if preset is not None:
                 commands = augment_commands(commands, preset, context)
@@ -482,6 +499,7 @@ class LammpsBaseCalculation(CalcJob):
             context.update(_system_context_fields(system))
             if preset is not None:
                 context.update(field_default_context(preset, system))
+                _apply_context_hook(preset, system, context, structure, potential)
         return context
 
     def _atom_style(self, commands: list[dict[str, Any]]) -> str:
