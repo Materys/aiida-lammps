@@ -101,6 +101,25 @@ def atom_type_id_map(structure, type_order: list[str] | None = None) -> dict[str
     return {key: index + 1 for index, key in enumerate(ordered)}
 
 
+def lammps_type_label_to_id_map(
+    structure, type_order: list[str] | None = None
+) -> dict[str, int]:
+    """``lammps_type`` kind-property label -> 1-based atom-type id in the rendered
+    data file (inverse of the ``Atom Type Labels`` section). Used to remap
+    label-keyed coeff entries (e.g. from a typing-emitted coeff file) onto the
+    data file's type numbering.
+    """
+    ordered, kind_by_type_key = _type_key_order(structure, type_order)
+    out: dict[str, int] = {}
+    for index, key in enumerate(ordered):
+        label = (getattr(kind_by_type_key[key], "properties", {}) or {}).get(
+            "lammps_type"
+        )
+        if label is not None:
+            out[str(label)] = index + 1
+    return out
+
+
 def atom_type_label_pairs(
     structure, type_order: list[str] | None = None
 ) -> list[list[Any]]:
@@ -294,16 +313,11 @@ def generate_lammps_structure(
         f"{cell[1, 0]:20.10f} {cell[2, 0]:20.10f} {cell[2, 1]:20.10f} xy xz yz\n\n"
     )
 
-    filestring += "Masses\n\n"
-    for type_key in sorted(type_key_id_map.keys()):
-        filestring += (
-            f"{type_key_id_map[type_key]} {kind_by_type_key[type_key].mass:20.10f} \n"
-        )
-    filestring += "\n"
-
     # Atom Type Labels section, emitted only when every atom type carries a
-    # 'lammps_type' kind property (e.g. from the typing calcfunction), so that
-    # pair_coeff/bond_coeff etc. can use the force-field labels instead of ids
+    # 'lammps_type' kind property (e.g. from the typing calcfunction). It MUST
+    # precede Masses/Atoms: LAMMPS read_data rejects type labels read after a
+    # section that already uses type ids ("Must read Type Labels before any
+    # section involving types").
     type_labels = {
         type_key_id_map[key]: (
             getattr(kind_by_type_key[key], "properties", {}) or {}
@@ -315,6 +329,13 @@ def generate_lammps_structure(
         for type_id in sorted(type_labels):
             filestring += f"{type_id} {type_labels[type_id]}\n"
         filestring += "\n"
+
+    filestring += "Masses\n\n"
+    for type_key in sorted(type_key_id_map.keys()):
+        filestring += (
+            f"{type_key_id_map[type_key]} {kind_by_type_key[type_key].mass:20.10f} \n"
+        )
+    filestring += "\n"
 
     if atom_style in ("atomic", "charge"):
         # legacy header without a style comment (byte-identical output)

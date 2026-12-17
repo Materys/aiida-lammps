@@ -181,6 +181,212 @@ def ensure_default_dump(
     return [*commands, dump_cmd]
 
 
+def move_labelmap_after_read(commands: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Move any ``labelmap`` commands to just after the ``read_data``/``read_restart``
+    entry.
+
+    LAMMPS requires the simulation box to exist before ``labelmap`` ("Labelmap command
+    before simulation box is defined"), so a labelmap in the setup prefix (where preset
+    injections land, before the auto-inserted ``read_data``) would abort the run.
+    """
+    labelmaps = [e for e in commands if e["command"] == "labelmap"]
+    if not labelmaps:
+        return commands
+    rest = [e for e in commands if e["command"] != "labelmap"]
+    for i, entry in enumerate(rest):
+        if entry["command"] in ("read_data", "read_restart"):
+            return [*rest[: i + 1], *labelmaps, *rest[i + 1 :]]
+    pos = _setup_prefix_len(rest)
+    return [*rest[:pos], *labelmaps, *rest[pos:]]
+
+
+#: coeff commands that may reference the potential file by name
+COEFF_FILE_COMMANDS = frozenset(
+    {"pair_coeff", "bond_coeff", "angle_coeff", "dihedral_coeff", "improper_coeff"}
+)
+#: coeff section name -> (command, bonded kind or None, default style command)
+SECTION_TO_COMMAND = {
+    "Pair Coeffs": ("pair_coeff", None, None),
+    "PairIJ Coeffs": ("pair_coeff", None, None),
+    "Bond Coeffs": ("bond_coeff", "bonds", ("bond_style", ["harmonic"])),
+    "Angle Coeffs": ("angle_coeff", "angles", ("angle_style", ["harmonic"])),
+    "Dihedral Coeffs": ("dihedral_coeff", "dihedrals", ("dihedral_style", ["charmm"])),
+    "Improper Coeffs": ("improper_coeff", "impropers", ("improper_style", ["cvff"])),
+}
+
+
+def expand_potential_coeff_commands(
+    commands: list[dict[str, Any]],
+    potential,
+    structure,
+    potential_filename: str,
+) -> list[dict[str, Any]]:
+    """Expand coeff commands that reference the potential file into inline commands.
+
+    LAMMPS pair/bond/... styles (lj/*, harmonic, charmm, cvff) do not read coeff
+    files via ``*_coeff * * <file>`` — coeffs are consumed either as data-file
+    sections or as inline numeric args. The typing-emitted coeff file on the
+    potential node carries label-keyed ``* Coeffs`` sections; this rewrites every
+    ``*_coeff ... <potential_filename> ...`` command into one inline command per
+    coeff entry, remapping force-field labels to the data file's type ids
+    (atom types via the structure's ``lammps_type`` labels, bonded types via the
+    potential node's ``bonded_type_labels`` attribute, whose ids are exactly the
+    ``bond_types``/... arrays on the typed structure).
+
+    Also inserts default style commands (``bond_style harmonic`` etc.) before the
+    first expanded command when the corresponding section is present but no style
+    command exists yet; ``pair_style`` defaults to the potential's ``pair_style``
+    (with a 12.0 cutoff for lj/* styles).
+
+    :returns: the rewritten command list.
+    :raises InputValidationError: if the potential carries coeff sections but no
+        coeff command references the potential file, or a label cannot be remapped.
+    """
+    from aiida.common.exceptions import InputValidationError
+
+    from aiida_lammps.parsers.utils import lammps_type_label_to_id_map
+    from aiida_lammps.typing import (
+        KEY_BONDED_TYPE_LABELS,
+        extract_coeff_sections,
+    )
+
+    sections = extract_coeff_sections(
+        potential.read_bytes().decode("utf-8", errors="replace")
+    )
+    if not sections:
+        return commands  # not a coeff file (e.g. reaxff ffield / MLIP): leave as-is
+
+    type_order = (
+        list(potential.species) if getattr(potential, "species", None) else None
+    )
+    atom_label_to_id = lammps_type_label_to_id_map(structure, type_order)
+    bonded_label_to_id: dict[str, dict[str, int]] = {}
+    attrs = potential.base.attributes
+    btl = attrs.get(KEY_BONDED_TYPE_LABELS) if KEY_BONDED_TYPE_LABELS in attrs else {}
+    for kind, id_to_label in (btl or {}).items():
+        bonded_label_to_id[kind] = {
+            str(label): int(tid) for tid, label in id_to_label.items()
+        }
+
+    def remap_atom(label: str) -> str:
+        if label not in atom_label_to_id:
+            raise InputValidationError(
+                f"coeff entry label {label!r} has no matching 'lammps_type' kind property "
+                "on the structure; the coeff file and the typed structure are inconsistent"
+            )
+        return str(atom_label_to_id[label])
+
+    def remap_bonded(kind: str, label: str) -> str:
+        mapping = bonded_label_to_id.get(kind, {})
+        if label not in mapping:
+            raise InputValidationError(
+                f"coeff entry label {label!r} has no matching '{kind}' type label on the "
+                "potential node; the coeff file and the typed structure are inconsistent"
+            )
+        return str(mapping[label])
+
+    pair_style_args = None
+    if getattr(potential, "pair_style", ""):
+        pair_style_args = str(potential.pair_style).split()
+
+    def expand_section(section: str) -> list[dict[str, Any]]:
+        command, kind, _style = SECTION_TO_COMMAND[section]
+        entries = []
+        for line in sections.get(section, []):
+            tokens = line.split()
+            if command == "pair_coeff":
+                if len(tokens) == 4:  # PairIJ-style "li lj eps sig"
+                    args = [
+                        remap_atom(tokens[0]),
+                        remap_atom(tokens[1]),
+                        tokens[2],
+                        tokens[3],
+                    ]
+                else:  # per-type "li eps sig" -> diagonal; i != j via pair_modify mix
+                    args = [
+                        remap_atom(tokens[0]),
+                        remap_atom(tokens[0]),
+                        tokens[1],
+                        tokens[2],
+                    ]
+            else:
+                args = [remap_bonded(kind, tokens[0]), *tokens[1:]]
+            entries.append({"command": command, "args": args})
+        return entries
+
+    command_to_section = {
+        v[0]: k for k, v in SECTION_TO_COMMAND.items() if k != "PairIJ Coeffs"
+    }
+    out: list[dict[str, Any]] = []
+    referenced: set[str] = set()
+    for entry in commands:
+        command = entry["command"]
+        if command in COEFF_FILE_COMMANDS and potential_filename in entry.get(
+            "args", []
+        ):
+            if command == "pair_coeff":
+                section = (
+                    "Pair Coeffs" if "Pair Coeffs" in sections else "PairIJ Coeffs"
+                )
+            else:
+                section = command_to_section[command]
+            out.extend(expand_section(section))
+            referenced.add(command)
+        else:
+            out.append(entry)
+
+    if "pair_coeff" not in referenced:
+        raise InputValidationError(
+            f"the potential input carries force-field coeff sections but no "
+            f"pair_coeff command references {potential_filename!r}; add e.g. "
+            f"pair_coeff * * {potential_filename} (with the potential's species) — it is "
+            "expanded to inline coeff commands automatically"
+        )
+    # sections present but never referenced by a user/platform command (e.g. the
+    # platform only auto-adds pair_coeff): emit their inline coeff commands before
+    # the first action command, so e.g. bond coeffs are set when Bonds exist
+    missing = [
+        (SECTION_TO_COMMAND[s][0], expand_section(s))
+        for s in sections
+        if SECTION_TO_COMMAND[s][0] not in referenced
+    ]
+    if missing:
+        insert_at = next(
+            (i for i, e in enumerate(out) if e["command"] in ACTION_COMMANDS),
+            len(out),
+        )
+        extra = [e for _cmd, entries in missing for e in entries]
+        out = [*out[:insert_at], *extra, *out[insert_at:]]
+
+    # ensure the style commands exist before the first expanded coeff command
+    needed_styles: list[tuple[str, list[str]]] = []
+    for section, (_cmd, _kind, style) in SECTION_TO_COMMAND.items():
+        if section in sections and style is not None:
+            style_cmd, style_args = style
+            # 5-arg angle coeffs carry a Urey-Bradley term -> charmm style
+            if section == "Angle Coeffs" and any(
+                len(line.split()) == 5 for line in sections["Angle Coeffs"]
+            ):
+                style_cmd, style_args = "angle_style", ["charmm"]
+            if not any(e["command"] == style_cmd for e in out):
+                needed_styles.append((style_cmd, style_args))
+    if "Pair Coeffs" in sections and pair_style_args is not None:
+        if not any(e["command"] == "pair_style" for e in out):
+            args = list(pair_style_args)
+            if args[0].startswith("lj/charmm") and len(args) == 1:
+                args += ["10.0", "12.0"]  # lj/charmm needs inner+outer LJ cutoffs
+            elif args[0].startswith("lj/") and len(args) == 1:
+                args.append("12.0")  # other lj/* styles need one cutoff
+            needed_styles.insert(0, ("pair_style", args))
+    if needed_styles:
+        first_coeff = next(
+            i for i, e in enumerate(out) if e["command"] in COEFF_FILE_COMMANDS
+        )
+        style_entries = [{"command": cmd, "args": args} for cmd, args in needed_styles]
+        out = [*out[:first_coeff], *style_entries, *out[first_coeff:]]
+    return out
+
+
 def rewrite_for_restart(
     commands: list[dict[str, Any]],
     restart_filename: str,

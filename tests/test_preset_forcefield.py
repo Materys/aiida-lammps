@@ -80,20 +80,20 @@ FF_COMMANDS = [
 
 FF_SYSTEM = {"preset": "forcefield"}
 
-# Golden input.in: the injected atom_style and labelmap land in the setup
-# prefix (before the auto-inserted read_data; the labelmap id/label pairs come
-# from the kinds' 'lammps_type' properties with ids in the potential's species
-# order, C=1 H=2); right after read_data come the auto-emitted per-molecule
-# groups (ticket 24: atom_style full + inferred molecule ID 1 -> one group
-# command), then the remaining injections in preset order, the user's pair
-# commands and the default dump before run.
+# Golden input.in: the injected atom_style lands in the setup prefix (before
+# the auto-inserted read_data); the labelmap id/label pairs (from the kinds'
+# 'lammps_type' properties, ids in the potential's species order, C=1 H=2)
+# must come AFTER read_data (LAMMPS requires the box to exist before labelmap);
+# right after read_data come the auto-emitted per-molecule groups (ticket 24),
+# then the remaining injections in preset order, the user's pair commands and
+# the default dump before run.
 EXPECTED_INPUT_IN = (
     "units real\n"
     "boundary p p p\n"
     "atom_style full\n"
-    "labelmap atom 1 CT 2 HC\n"
     "read_data structure.dat\n"
     "group aiida_mol_1 molecule 1\n"
+    "labelmap atom 1 CT 2 HC\n"
     "special_bonds charmm\n"
     "pair_modify mix geometric\n"
     "kspace_style pppm 1.0e-4\n"
@@ -120,15 +120,15 @@ EXPECTED_STRUCTURE_DAT = (
     "0.0        10.0000000000 zlo zhi\n"
     "        0.0000000000         0.0000000000         0.0000000000 xy xz yz\n"
     "\n"
-    "Masses\n"
-    "\n"
-    "1        12.0107000000 \n"
-    "2         1.0079400000 \n"
-    "\n"
     "Atom Type Labels\n"
     "\n"
     "1 CT\n"
     "2 HC\n"
+    "\n"
+    "Masses\n"
+    "\n"
+    "1        12.0107000000 \n"
+    "2         1.0079400000 \n"
     "\n"
     "Atoms # full\n"
     "\n"
@@ -425,9 +425,10 @@ def test_forcefield_golden_input_in(aiida_profile, lammps_code):
     input_in = _read(folder, "input.in")
     assert input_in == EXPECTED_INPUT_IN
     lines = input_in.splitlines()
-    # the injected atom_style and labelmap precede the auto-inserted read_data ...
+    # the injected atom_style precedes the auto-inserted read_data ...
     assert lines.index("atom_style full") < lines.index("read_data structure.dat")
-    assert lines.index("labelmap atom 1 CT 2 HC") < lines.index(
+    # ... but labelmap must come after it (LAMMPS needs the box before labelmap)
+    assert lines.index("labelmap atom 1 CT 2 HC") > lines.index(
         "read_data structure.dat"
     )
     # ... and the remaining injections follow in preset order after read_data

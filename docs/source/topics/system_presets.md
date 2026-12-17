@@ -136,14 +136,30 @@ potential = result["potential"] # LammpsPotentialData carrying the force-field f
 
 Backends that can export their force field to LAMMPS also emit a **coeff file** — a LAMMPS data-file
 fragment with `Pair Coeffs` / `Bond Coeffs` / `Angle Coeffs` / `Dihedral Coeffs` / `Improper Coeffs`
-sections extracted (by the standalone pure-Python parser
-{func}`~aiida_lammps.typing.extract_coeff_sections`) from the engine's own LAMMPS export:
-`Interchange.to_lammps` (openff-interchange) for `smirnoff`, the parmed LAMMPS data writer for
-`opls-aa`/Foyer. The coeff file becomes the content of the emitted `potential` node (the
-`pair_coeff`/`bond_coeff` target), while the serialized force-field object (e.g. the OpenFF XML) is
-kept on the node under the `force_field_source` attribute as provenance only. Coeff extraction is lazy
-and best-effort: if the export engine is not installed, typing/charges are still returned and the coeff
-file is simply left empty; a `TypingError` is raised only when typing itself is impossible.
+sections, **label-keyed by the force-field type labels and in LAMMPS `real` units** (kcal/mol, Å,
+degrees): extracted from the engine's own LAMMPS export (`Interchange.to_lammps`, openff-interchange)
+for `smirnoff`, or built in-process from the typed structure / openmm System
+({func}`~aiida_lammps.typing._coeff_sections_from_typed`) for `opls-aa` (Foyer), the OpenMM-direct
+backends (`amber19`, `charmm36`, ...) and `gaff2-bcc` (parmed 4.x ships no LAMMPS writer anymore).
+The coeff file becomes the content of the emitted `potential` node, while the serialized
+force-field object (e.g. the OpenFF XML) is kept on the node under the `force_field_source`
+attribute as provenance only. Coeff extraction is lazy and best-effort: if it fails,
+typing/charges are still returned and the coeff file is left empty; a `TypingError` is raised
+only when typing itself is impossible.
+
+**Consumption at run time**: the lj/harmonic/charmm/cvff LAMMPS styles in the bundled build do
+*not* read coeff files via `pair_coeff * * <file>` — they take inline numeric args (coeff files are
+only read by data-file coeff sections and manybody styles like reaxff/mliap). So
+`lammps.base` expands any `*_coeff ... potential.dat ...` command into one inline `*_coeff`
+command per coeff entry, remapping labels to the `structure.dat` type ids
+({func}`~aiida_lammps.validation.renderer.expand_potential_coeff_commands`), and auto-inserts the
+matching style commands (`bond_style harmonic`, `angle_style harmonic`, `dihedral_style charmm`,
+`improper_style cvff`, `pair_style` from the potential node) when absent. Coeff sections present on
+the potential but never referenced by a coeff command are emitted too (before the first `run`),
+and a coeff-carrying potential with no referencing `pair_coeff` at all is an input error.
+Also note the data-file ordering rules this relies on: `Atom Type Labels` is written **before**
+`Masses` (LAMMPS `read_data` rejects labels read after a type-using section), and `labelmap` commands
+are moved to **after** `read_data` (LAMMPS requires the box to exist before `labelmap`).
 
 ## The `[typing]` extra and the daemon profile
 

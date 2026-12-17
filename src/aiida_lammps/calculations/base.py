@@ -41,6 +41,8 @@ from aiida_lammps.validation.renderer import (
     ensure_default_dump,
     ensure_molecule_groups,
     ensure_read_data,
+    expand_potential_coeff_commands,
+    move_labelmap_after_read,
     output_filenames,
     render_input_in,
     rewrite_for_restart,
@@ -571,6 +573,8 @@ class LammpsBaseCalculation(CalcJob):
 
         # auto-insert read_data and the default binary dump
         commands = ensure_read_data(commands, STRUCTURE_FILENAME)
+        # labelmap needs the simulation box, so it must come after the read
+        commands = move_labelmap_after_read(commands)
         dump_every = settings.get("dump_every", 100)
         commands = ensure_default_dump(commands, dump_every=dump_every)
         # optional 1-atom pre-flight run (off by default)
@@ -594,6 +598,16 @@ class LammpsBaseCalculation(CalcJob):
             # molecule IDs in the data file), so preset fields like the rigid/CG
             # 'constraints' can target whole molecules by name
             commands = ensure_molecule_groups(commands, molecule_ids)
+        # a typing-emitted coeff file on the potential node is expanded into inline
+        # coeff commands (lj/* and harmonic/charmm/cvff styles take numeric args,
+        # not files); labels are remapped to the data file's type ids below
+        if "potential" in self.inputs:
+            commands = expand_potential_coeff_commands(
+                commands,
+                self.inputs.potential,
+                self.inputs.structure,
+                POTENTIAL_FILENAME,
+            )
         # atom-type ids follow the potential's species order when a potential is
         # given, so pair_coeff * * <file> <species> aligns with the numbering
         type_order = (

@@ -40,20 +40,21 @@ order of first appearance over the derived entries, matching the type columns of
 the Bonds/Angles/Dihedrals/Impropers sections of ``structure.dat`` and the type
 columns of the coeff sections the backend emits. When the backend cannot
 provide bonded types, the type arrays default to 1 (a user-supplied
-``bond_types`` array is kept as-is). Backends that can export their force field
-to LAMMPS additionally emit a **coeff file** -- a LAMMPS data-file fragment
-with ``Pair Coeffs``/``Bond Coeffs``/``Angle Coeffs``/``Dihedral Coeffs``/
-``Improper Coeffs`` sections extracted from the engine's own LAMMPS export
-(openff-interchange ``Interchange.to_lammps`` for SMIRNOFF, the parmed LAMMPS
-data writer for OPLS-AA/Foyer) via the standalone :func:`extract_coeff_sections`
-parser. The coeff file becomes the content of the emitted potential node (the
+``bond_types`` array is kept as-is). Backends additionally emit a **coeff file**
+-- a LAMMPS data-file fragment with ``Pair Coeffs``/``Bond Coeffs``/
+``Angle Coeffs``/``Dihedral Coeffs``/``Improper Coeffs`` sections, label-keyed
+by the force-field type labels, in LAMMPS ``real`` units: extracted from the
+engine's own LAMMPS export (openff-interchange ``Interchange.to_lammps``) for
+SMIRNOFF, or built directly from the typed structure / openmm System
+(:func:`_coeff_sections_from_typed`) for the Foyer and OpenMM-direct backends
+(parmed 4.x ships no LAMMPS writer anymore, so the sections are built in-process).
+The coeff file becomes the content of the emitted potential node (the
 ``pair_coeff``/``bond_coeff`` target), while the serialized force-field object
 (e.g. the OpenFF XML) is kept on the node as the ``force_field_source``
-attribute (provenance only). Coeff extraction is lazy and best-effort: when the
-extra engine needed for the export is not installed the backend still returns
-typing/charges and leaves the coeff file empty; a :class:`TypingError` is
-raised only when typing itself is impossible (missing engine), never because
-coeff extraction failed.
+attribute (provenance only). Coeff extraction is lazy and best-effort: when it
+fails the backend still returns typing/charges and leaves the coeff file
+empty; a :class:`TypingError` is raised only when typing itself is impossible
+(missing engine), never because coeff extraction failed.
 
 Force-field backends live in the injectable :data:`FORCE_FIELD_BACKENDS`
 registry (name -> callable). The bundled registry is **static**: every
@@ -737,7 +738,12 @@ def _typing_impl(structure: orm.StructureData, ff_name: str) -> dict:
                                 f"force field {ff_name!r} backend returned a {kind} type "
                                 f"for atoms {mapped}, which is not a derived {kind} entry"
                             )
-                        bonded_labels[kind][j] = _norm_label(label)
+                        # multi-term dihedrals arrive as a list of per-term labels
+                        bonded_labels[kind][j] = (
+                            [_norm_label(l) for l in label]
+                            if isinstance(label, list)
+                            else _norm_label(label)
+                        )
 
     untyped = [i for i, label in enumerate(atom_labels) if label is None]
     if untyped:
@@ -763,30 +769,47 @@ def _typing_impl(structure: orm.StructureData, ff_name: str) -> dict:
     # sections of structure.dat and of the backend-emitted coeff sections.
     # Kinds the backend could not type fall back to a user-supplied type array
     # when present, else to all-1 (the documented default).
+    # Multi-term dihedral entries (label is a list) are EXPANDED: the quartet is
+    # listed once per term with the per-term type id, matching the per-term
+    # Dihedral Coeffs lines of the coeff file.
     bonded_type_arrays: dict[str, np.ndarray] = {}
     bonded_type_labels: dict[str, dict] = {}
+    expanded_entries: dict[str, list] = {}
     for kind in topology.TOPOLOGY_KINDS:
         entries = kind_entries[kind]
         labels = bonded_labels[kind]
         type_array = topology.TOPOLOGY_TYPE_ARRAYS[kind]
         if any(label is not None for label in labels):
             kind_label_to_id: dict = {}
-            ids = np.ones(len(entries), dtype=np.int64)
-            for i, label in enumerate(labels):
+            exp_entries: list = []
+            exp_labels: list = []
+            for entry, label in zip(entries, labels):
+                if isinstance(label, list):
+                    for sub in label:
+                        exp_entries.append(entry)
+                        exp_labels.append(sub)
+                else:
+                    exp_entries.append(entry)
+                    exp_labels.append(label)
+            ids = np.ones(len(exp_entries), dtype=np.int64)
+            for i, label in enumerate(exp_labels):
                 if label is None:
                     continue  # untyped entry -> default type 1
                 if label not in kind_label_to_id:
                     kind_label_to_id[label] = len(kind_label_to_id) + 1
                 ids[i] = kind_label_to_id[label]
+            expanded_entries[kind] = exp_entries
             bonded_type_arrays[kind] = ids
             bonded_type_labels[kind] = {
                 str(type_id): str(label) for label, type_id in kind_label_to_id.items()
             }
         elif type_array in structure.get_arraynames():
+            expanded_entries[kind] = entries
             bonded_type_arrays[kind] = np.asarray(
                 structure.get_array(type_array), dtype=np.int64
             ).reshape(-1)
         else:
+            expanded_entries[kind] = entries
             bonded_type_arrays[kind] = np.ones(len(entries), dtype=np.int64)
 
     typed = _build_typed_structure(structure, typing, atom_labels)
@@ -798,7 +821,7 @@ def _typing_impl(structure: orm.StructureData, ff_name: str) -> dict:
     for kind in topology.TOPOLOGY_KINDS:
         typed.set_array(
             topology.TOPOLOGY_ARRAYS[kind],
-            np.asarray(kind_entries[kind], dtype=np.int64),
+            np.asarray(expanded_entries[kind], dtype=np.int64),
         )
         typed.set_array(topology.TOPOLOGY_TYPE_ARRAYS[kind], bonded_type_arrays[kind])
     potential = _make_potential(
@@ -929,14 +952,28 @@ def _representative_parmed(structure, atoms, inference):
 
 
 def _parmed_term_label(term) -> str | None:
-    """Force-field label of a typed parmed term (``.type``), or None if untyped."""
+    """Force-field label of a typed parmed term (``.type``), or None if untyped.
+
+    SMIRKS (foyer/openff-style) and named types (OPLS) win; template-FF types carry
+    no name, so the label falls back to the atom-type names joined by ``-``
+    (CHARMM/AMBER convention, e.g. ``CT-CT``, ``CT-CT-CT-CT``).
+    """
     ptype = getattr(term, "type", None)
     if ptype is None:
         return None
+    if isinstance(ptype, list):  # multi-term dihedral: label from the atoms
+        ptype = ptype[0] if ptype else None
+        if ptype is None:
+            return None
     for attr in ("smirks", "name", "id"):
         value = getattr(ptype, attr, None)
         if value:
             return str(value)
+    with contextlib.suppress(Exception):
+        return "-".join(
+            str(a.atom_type.name if a.atom_type is not None else "?")
+            for a in _term_atoms(term)
+        )
     return str(ptype)
 
 
@@ -954,52 +991,302 @@ def _term_atoms(term) -> list:
     return out
 
 
-def _parmed_bonded_types(typed, inference, derived, atoms) -> dict[str, list]:
-    """Per-entry FF labels of a typed parmed structure, in derived order."""
+def _typed_terms_by_entry(typed, inference, derived, atoms) -> dict[str, list]:
+    """The typed parmed terms that correspond to the representative molecule's real
+    derived entries, per kind, in representative-entry order. Each element is the
+    LIST of typed terms sharing the entry's canonical key (empty where untyped):
+    multi-term dihedrals arrive as several ``Dihedral`` objects over the same
+    quartet. ``load_topology`` also materializes 1-4 exception "bonds" — those are
+    NOT real connectivity and are excluded here."""
     atoms = [int(a) for a in atoms]
+    local = {a: k for k, a in enumerate(atoms)}
+    # note: parmed flags CHARMM wildcard (X-CT-CT-X) torsions as improper=True, so
+    # the dihedral term list must include ALL typed.dihedrals, not just the
+    # proper ones — matching is by canonical key against the derived entries anyway
     term_lists = {
         "bonds": list(typed.bonds),
         "angles": list(typed.angles),
-        "dihedrals": [d for d in typed.dihedrals if not getattr(d, "improper", False)],
+        "dihedrals": list(typed.dihedrals),
         "impropers": list(typed.impropers),
     }
-    bonded: dict[str, list] = {}
+    out: dict[str, list] = {}
     for kind, terms in term_lists.items():
-        label_by_key: dict = {}
+        by_key: dict = {}
         for term in terms:
             indices = [int(a.idx) for a in _term_atoms(term)]
+            if any(i not in local for i in indices):
+                continue  # term touches an extra particle / foreign atom
             key = topology.canonical_key(kind, [atoms[i] for i in indices])
-            label_by_key[key] = _parmed_term_label(term)
+            by_key.setdefault(key, []).append(term)
         rep_entries = representative_bonded_entries(inference, derived, kind, atoms)
-        bonded[kind] = [
-            label_by_key.get(topology.canonical_key(kind, entry))
+        out[kind] = [
+            by_key.get(topology.canonical_key(kind, entry), [])
             for _global_idx, entry in rep_entries
         ]
-    return bonded
+    return out
 
 
-def _lammps_data_text_from_parmed(struct) -> str:
-    """Export a parmed Structure to LAMMPS data-file text (best effort)."""
-    from parmed.lammps import LammpsDataFile
+def _dihedral_term_params(term) -> list:
+    """Periodic Fourier parameters (``phi_k``-carrying types) of a parmed dihedral."""
+    types = term.type if isinstance(term.type, list) else [term.type]
+    return [t for t in types if t is not None and hasattr(t, "phi_k")]
 
-    buf = io.StringIO()
-    with contextlib.suppress(Exception):
-        LammpsDataFile.write(struct, buf)
-        return buf.getvalue()
-    with contextlib.suppress(Exception):
-        LammpsDataFile.from_structure(struct).write(buf)
-        return buf.getvalue()
-    import os
-    import tempfile
 
-    fd, path = tempfile.mkstemp(suffix=".data")
-    os.close(fd)
-    try:
-        struct.save(path, format="lammps")
-        with open(path, encoding="utf8") as handle:
-            return handle.read()
-    finally:
-        os.unlink(path)
+def _dihedral_entry_labels(terms) -> list[str] | None:
+    """One LAMMPS dihedral-type label per periodic Fourier term of a dihedral entry.
+
+    LAMMPS' ``dihedral_style charmm`` holds a single (K, n, d, weight) per dihedral
+    type, so a multi-term CHARMM/AMBER torsion is represented as the same quartet
+    listed once per term with distinct type ids. The first term of a type carries
+    weight 1.0 (the 1-4 nonbonded is then counted exactly once per quartet, by that
+    entry), the remaining terms carry weight 0.0. Labels are ``<base>``,
+    ``<base>~2``, ``<base>~3`` ... so several quartets sharing one FF type reuse the
+    same type ids.
+    """
+    if not terms:
+        return None
+    base = _parmed_term_label(terms[0])
+    if base is None:
+        return None
+    n = sum(len(_dihedral_term_params(t)) for t in terms)
+    return [base] + [f"{base}~{k + 1}" for k in range(1, n)]
+
+
+def _parmed_bonded_types(typed, inference, derived, atoms) -> dict[str, list]:
+    """Per-entry FF labels of a typed parmed structure, in derived order.
+
+    Dihedral entries with several periodic terms map to a LIST of labels (one per
+    term, see :func:`_dihedral_entry_labels`); all other kinds map to a single
+    label or None."""
+    terms_by_entry = _typed_terms_by_entry(typed, inference, derived, atoms)
+    out: dict[str, list] = {}
+    for kind, term_lists in terms_by_entry.items():
+        labels = []
+        for terms in term_lists:
+            if kind == "dihedrals":
+                labels.append(_dihedral_entry_labels(terms))
+            else:
+                labels.append(_parmed_term_label(terms[0]) if terms else None)
+        out[kind] = labels
+    return out
+
+
+def _lj_per_particle(system, n: int) -> list[tuple[float, float, float]]:
+    """Per-particle ``(charge[e], sigma[A], epsilon[kcal/mol])`` from an openmm System.
+
+    AMBER-style XMLs carry LJ in the ``NonbondedForce``; CHARMM-style XMLs put it in a
+    ``CustomNonbondedForce`` with ``acoef``/``bcoef`` type tables (``acoef = 4*eps*sig^12``,
+    ``bcoef = 4*eps*sig^6``), recovered here from the table diagonal.
+    """
+    import openmm.unit as unit
+
+    nb = cnb = None
+    for force in system.getForces():
+        name = force.__class__.__name__
+        if name == "NonbondedForce":
+            nb = force
+        elif name == "CustomNonbondedForce" and "acoef" in force.getEnergyFunction():
+            cnb = force
+    out: list[tuple[float, float, float]] = []
+    if nb is not None:
+        for i in range(n):
+            q, sig, eps = nb.getParticleParameters(i)
+            out.append(
+                (
+                    q.value_in_unit(unit.elementary_charge),
+                    sig.value_in_unit(unit.angstrom),
+                    eps.value_in_unit(unit.kilocalorie_per_mole),
+                )
+            )
+        if any(eps != 0.0 for _q, _s, eps in out):
+            return out
+    if cnb is None:
+        return out or [(0.0, 0.0, 0.0)] * n
+    ptypes = [int(cnb.getParticleParameters(i)[0]) for i in range(n)]
+    tables = {
+        cnb.getTabulatedFunctionName(k): cnb.getTabulatedFunction(k)
+        for k in range(cnb.getNumTabulatedFunctions())
+    }
+    a_tab, b_tab = tables["acoef"], tables["bcoef"]
+    xs, ys, avals = a_tab.getFunctionParameters()
+    _xs2, _ys2, bvals = b_tab.getFunctionParameters()
+    type_lj: dict[int, tuple[float, float]] = {}
+    for t in set(ptypes):
+        a = avals[t * xs + t]  # kJ/mol * nm^12
+        b = bvals[t * xs + t]  # kJ/mol * nm^6
+        sig_nm = (a / b) ** (1.0 / 6.0) if b else 0.0
+        eps_kj = b * b / (4.0 * a) if a else 0.0
+        type_lj[t] = (sig_nm * 10.0, eps_kj / 4.184)
+    charges = []
+    if nb is not None:
+        for i in range(n):
+            charges.append(
+                nb.getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
+            )
+    else:
+        charges = [0.0] * n
+    return [(charges[i], *type_lj[ptypes[i]]) for i in range(n)]
+
+
+def _coeff_sections_from_typed(
+    typed, pair_lj, real_terms: dict | None = None
+) -> dict[str, list[str]]:
+    """Label-keyed LAMMPS coeff sections (LAMMPS ``real`` units) from a typed parmed
+    Structure. ``pair_lj`` is a per-atom list of ``(charge, sigma[A], epsilon[kcal/mol])``.
+    ``real_terms`` (from :func:`_typed_terms_by_entry`) restricts the bonded terms to the
+    representative molecule's real derived entries; when None, all terms are used.
+
+    - ``Pair Coeffs``: one ``label eps sigma`` entry per atom type (i != j cross terms
+      come from ``pair_modify mix geometric`` at run time).
+    - ``Bond Coeffs`` (bond_style harmonic): ``label K r0`` with K in kcal/mol/A^2.
+    - ``Angle Coeffs`` (angle_style harmonic): ``label K theta0``, theta0 in degrees.
+    - ``Dihedral Coeffs`` (dihedral_style charmm): ``label K n d 1.0`` per Fourier term.
+    - ``Improper Coeffs`` (improper_style cvff): ``label K d n`` for periodic impropers
+      (d = -1 for phase 180 deg).
+
+    Labels are the same force-field labels reported in ``ForceFieldResult.bonded_types``
+    / ``atom_types`` (see :func:`_parmed_term_label`), so the calc can remap them to the
+    structure.dat type ids via the potential node's label attributes.
+    """
+    pair: dict[str, tuple[float, float]] = {}
+    for atom, (_q, sig, eps) in zip(typed.atoms, pair_lj):
+        label = str(atom.atom_type.name) if atom.atom_type is not None else "?"
+        pair[label] = (eps, sig)
+    sections: dict[str, list[str]] = {
+        "Pair Coeffs": [f"{l} {e:.10g} {s:.10g}" for l, (e, s) in sorted(pair.items())]
+    }
+    term_lists = real_terms or {
+        kind: [[term] for term in terms]
+        for kind, terms in {
+            "bonds": list(typed.bonds),
+            "angles": list(typed.angles),
+            "dihedrals": list(typed.dihedrals),
+            "impropers": list(typed.impropers),
+        }.items()
+    }
+    bonds: dict[str, tuple[float, float]] = {}
+    for terms in term_lists["bonds"]:
+        for term in terms:
+            if term is None or term.type is None:
+                continue
+            bonds.setdefault(
+                _parmed_term_label(term), (float(term.type.k), float(term.type.req))
+            )
+    if bonds:
+        sections["Bond Coeffs"] = [
+            f"{l} {k:.10g} {r:.10g}" for l, (k, r) in sorted(bonds.items())
+        ]
+    # Urey-Bradley: CHARMM-style XMLs carry the 1-3 harmonic term as extra "bonds"
+    # in the bond list (parmed exposes them there, not via urey_bradleys); match
+    # them to the angle endpoints (atoms 1 and 3) and emit 5-arg angle coeffs
+    # (angle_style charmm: E = K (th - th0)^2 + Kub (r13 - r13_0)^2)
+    atom_pos = {id(a): i for i, a in enumerate(typed.atoms)}
+
+    def _idx(atom) -> int:
+        # parmed atoms carry .idx; duck-typed stubs fall back to list position
+        return int(atom_pos.get(id(atom), getattr(atom, "idx", -1)))
+
+    ub_by_pair: dict[tuple[int, int], tuple[float, float]] = {}
+    for term in typed.bonds:  # ALL bonds: the 1-3 UB terms are not derived bond entries
+        if term is None or term.type is None:
+            continue
+        idx = sorted(_idx(a) for a in _term_atoms(term))
+        if len(idx) == 2:
+            ub_by_pair.setdefault(
+                (idx[0], idx[1]), (float(term.type.k), float(term.type.req))
+            )
+    angles: dict[str, list[str]] = {}
+    any_ub = False
+    for terms in term_lists["angles"]:
+        for term in terms:
+            if term is None or term.type is None:
+                continue
+            label = _parmed_term_label(term)
+            k, th = float(term.type.k), float(term.type.theteq)
+            idx = [_idx(a) for a in _term_atoms(term)]
+            ub = (
+                ub_by_pair.get((min(idx[0], idx[2]), max(idx[0], idx[2])))
+                if len(idx) >= 3
+                else None
+            )
+            if ub is not None:
+                any_ub = True
+                # parmed already halves the openmm HarmonicBond k, so ub[0] is
+                # directly the LAMMPS angle_style charmm K_UB
+                angles.setdefault(label, []).append(
+                    f"{label} {k:.10g} {th:.10g} {ub[0]:.10g} {ub[1]:.10g}"
+                )
+            else:
+                angles.setdefault(label, []).append(f"{label} {k:.10g} {th:.10g}")
+    if angles:
+        if any_ub:
+            # angle_style charmm needs all angle coeffs in 5-arg form; pad the
+            # UB-less ones with zero UB
+            for label, ls in angles.items():
+                angles[label] = [
+                    ln if len(ln.split()) == 5 else f"{ln} 0 0" for ln in ls
+                ]
+        seen: set[str] = set()
+        lines = []
+        for _l, ls in sorted(angles.items()):
+            for ln in ls:
+                if ln not in seen:
+                    seen.add(ln)
+                    lines.append(ln)
+        sections["Angle Coeffs"] = lines
+    # dihedrals: one coeff line per periodic Fourier term, with per-term type
+    # labels (see _dihedral_entry_labels); weight 1.0 on the first term of each
+    # type so the 1-4 nonbonded is counted exactly once per quartet
+    dihedrals: dict[str, list[str]] = {}
+    for terms in term_lists["dihedrals"]:
+        labels = _dihedral_entry_labels(terms)
+        if labels is None:
+            continue
+        li = 0
+        for term in terms:
+            for t in _dihedral_term_params(term):
+                label = labels[li]
+                weight = 1.0 if li == 0 else 0.0
+                li += 1
+                dihedrals.setdefault(label, []).append(
+                    f"{label} {float(t.phi_k):.10g} {int(round(t.per))} "
+                    f"{float(t.phase):.10g} {weight:.10g}"
+                )
+    if dihedrals:
+        # dedup identical (label, params) lines: several entries may share one type
+        seen: set[str] = set()
+        lines = []
+        for _l, ls in sorted(dihedrals.items()):
+            for ln in ls:
+                if ln not in seen:
+                    seen.add(ln)
+                    lines.append(ln)
+        sections["Dihedral Coeffs"] = lines
+    impropers: dict[str, list[str]] = {}
+    for terms in term_lists["impropers"]:
+        for term in terms:
+            if term is None:
+                continue
+            types = term.type if isinstance(term.type, list) else [term.type]
+            label = _parmed_term_label(term)
+            for t in types:
+                if t is None:
+                    continue
+                if hasattr(t, "phi_k"):  # periodic -> cvff: E = K (1 + d cos(n phi))
+                    d = -1 if abs(abs(float(t.phase)) - 180.0) < 1e-6 else 1
+                    impropers.setdefault(label, []).append(
+                        f"{label} {float(t.phi_k):.10g} {d} {int(round(t.per))}"
+                    )
+    if impropers:
+        seen: set[str] = set()
+        lines = []
+        for _l, ls in sorted(impropers.items()):
+            for ln in ls:
+                if ln not in seen:
+                    seen.add(ln)
+                    lines.append(ln)
+        sections["Improper Coeffs"] = lines
+    return sections
 
 
 def _backend_foyer(
@@ -1049,11 +1336,21 @@ def _backend_foyer(
         [float(getattr(atom, "charge", 0.0) or 0.0) for atom in typed.atoms],
         dtype=np.float64,
     )
-    # coeff file: extract the * Coeffs sections of the engine's LAMMPS export
-    # (lazy and best effort: a missing export engine never fails typing)
+    # coeff file: label-keyed * Coeffs sections built from the typed parmed
+    # structure (parmed 4.x ships no LAMMPS writer, so the sections are built
+    # directly here; best effort — a failure never fails typing)
     coeff_file = b""
     with contextlib.suppress(Exception):
-        sections = extract_coeff_sections(_lammps_data_text_from_parmed(typed))
+        pair_lj = [
+            (
+                float(getattr(atom, "charge", 0.0) or 0.0),
+                float(atom.atom_type.sigma),
+                float(atom.atom_type.epsilon),
+            )
+            for atom in typed.atoms
+        ]
+        real_terms = _typed_terms_by_entry(typed, inference, derived, atoms)
+        sections = _coeff_sections_from_typed(typed, pair_lj, real_terms)
         if sections:
             coeff_file = render_coeff_file(sections)
     bonded_types = _parmed_bonded_types(typed, inference, derived, atoms)
@@ -1328,14 +1625,26 @@ def _backend_gaff_bcc(
             )
         labels = [t for t, _q in typed_atoms]
         charges = np.asarray([q for _t, q in typed_atoms], dtype=np.float64)
-        # coeff file: parmed AMBER -> LAMMPS export, best effort (parmed optional)
+        # coeff file: label-keyed * Coeffs sections from the parmed AMBER parameters,
+        # best effort (parmed optional; parmed 4.x ships no LAMMPS writer, so the
+        # sections are built directly from the typed structure)
         coeff_file = b""
         with contextlib.suppress(Exception):
             import parmed
 
             struct = parmed.load_file(mol2_path)
             struct.load_parameters(parmed.load_file(frcmod_path))
-            sections = extract_coeff_sections(_lammps_data_text_from_parmed(struct))
+            pair_lj = [
+                (
+                    float(getattr(atom, "charge", 0.0) or 0.0),
+                    float(atom.atom_type.sigma),
+                    float(atom.atom_type.epsilon),
+                )
+                for atom in struct.atoms
+            ]
+            derived = topology.derive_topology(inference.bonds, len(structure.sites))
+            real_terms = _typed_terms_by_entry(struct, inference, derived, atoms)
+            sections = _coeff_sections_from_typed(struct, pair_lj, real_terms)
             if sections:
                 coeff_file = render_coeff_file(sections)
         return ForceFieldResult(
@@ -1363,9 +1672,10 @@ def _backend_openmm(structure, atoms, inference, ff_spec: str) -> ForceFieldResu
 
     Per-atom labels are the matched template atom-type names and charges come from the
     typed structure (via ``parmed.openmm.load_topology`` on the created System). The
-    coeff file stays empty: parmed 4.x ships no LAMMPS writer, so coeff extraction is
-    best-effort and currently unavailable for this backend (the XML files are kept as
-    the potential node content / provenance instead).
+    coeff file carries label-keyed ``* Coeffs`` sections (LAMMPS real units) built
+    from the System's forces (:func:`_lj_per_particle` for LJ, the typed parmed
+    terms for bonded) via :func:`_coeff_sections_from_typed`; the XML files remain
+    the potential node's provenance attribute.
     """
     try:
         from openmm import app
@@ -1401,7 +1711,9 @@ def _backend_openmm(structure, atoms, inference, ff_spec: str) -> ForceFieldResu
             "charmm36's CGenFF UNK, proteins/lipids/water via amber*/lipid*/water files; "
             "try 'smirnoff', 'opls-aa' or 'gaff2-bcc' for general organic molecules"
         ) from exc
-    typed = parmed.openmm.load_topology(topology_in, system)
+    # condense_atom_types=False: keep distinct openmm types separate (condensing
+    # would merge e.g. C1/C2 and drop their different LJ params)
+    typed = parmed.openmm.load_topology(topology_in, system, condense_atom_types=False)
     # virtual sites are appended after the real atoms: keep only the real ones
     n_real = len(parmed_molecule.atoms)
     labels = [
@@ -1412,6 +1724,16 @@ def _backend_openmm(structure, atoms, inference, ff_spec: str) -> ForceFieldResu
         [float(getattr(atom, "charge", 0.0) or 0.0) for atom in typed.atoms[:n_real]],
         dtype=np.float64,
     )
+    # coeff file: label-keyed * Coeffs sections from the openmm System (LAMMPS real
+    # units); LJ from the System forces (CHARMM keeps it in a CustomNonbondedForce),
+    # bonded terms from the typed parmed structure (real derived entries only)
+    coeff_file = b""
+    with contextlib.suppress(Exception):
+        pair_lj = _lj_per_particle(system, topology_in.getNumAtoms())[:n_real]
+        real_terms = _typed_terms_by_entry(typed, inference, derived, atoms)
+        sections = _coeff_sections_from_typed(typed, pair_lj, real_terms)
+        if sections:
+            coeff_file = render_coeff_file(sections)
     bonded_types = _parmed_bonded_types(typed, inference, derived, atoms)
     # provenance: the concatenated XML files the ForceField was built from
     potential_file = b"\n".join(
@@ -1424,7 +1746,7 @@ def _backend_openmm(structure, atoms, inference, ff_spec: str) -> ForceFieldResu
         charges,
         potential_file,
         "",  # pair style falls back to _default_pair_style(ff_name)
-        coeff_file=b"",
+        coeff_file=coeff_file,
         bonded_types=bonded_types,
     )
 

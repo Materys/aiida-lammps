@@ -798,7 +798,9 @@ def test_typed_output_kind_properties_and_labels_section(aiida_profile, stub_bac
     check_species(potential, typed)  # must not raise: potential_symbol is the element
     content, _ = generate_lammps_structure(typed, "full")
     assert "Atom Type Labels" in content
-    section = content.split("Atom Type Labels")[1].split("Atoms")[0]
+    # the labels section precedes Masses (LAMMPS read_data requirement)
+    assert content.index("Atom Type Labels") < content.index("Masses")
+    section = content.split("Atom Type Labels\n\n")[1].split("\n\n")[0]
     pairs = [ln.split() for ln in section.splitlines() if ln.strip()]
     # no bare int ids as labels: every label is a real FF label (element+coordination)
     for type_id, label in pairs:
@@ -949,3 +951,216 @@ def test_gaff_bcc_requires_ambertools(monkeypatch):
     with pytest.raises(TypingError, match="AmberTools"):
         backend(structure, list(range(len(structure.sites))), inference)
     assert "parmed" not in sys.modules
+
+
+# ---------------------------------------------------------------------------
+# coeff-section exporter (pure duck-typed, no engine needed)
+# ---------------------------------------------------------------------------
+
+
+class _StubType:
+    def __init__(self, name=None, **params):
+        self.name = name
+        for k, v in params.items():
+            setattr(self, k, v)
+
+
+class _StubAtom:
+    def __init__(self, label, charge=0.0):
+        self.atom_type = _StubType(name=label)
+        self.charge = charge
+
+
+class _StubTerm:
+    def __init__(self, atoms, ptype, improper=False):
+        self._atoms = atoms
+        self.type = ptype
+        self.improper = improper
+
+    @property
+    def atoms(self):
+        return self._atoms
+
+
+def _stub_typed():
+    """A duck-typed 'typed parmed structure': 2 C + 1 O + 1 H ethanol-like."""
+    from types import SimpleNamespace
+
+    atoms = [_StubAtom("CT"), _StubAtom("CT"), _StubAtom("OH"), _StubAtom("HC")]
+    c1, c2, o, h = atoms
+    typed = SimpleNamespace()
+    typed.atoms = atoms
+    typed.bonds = [
+        _StubTerm([c1, c2], _StubType(k=340.0, req=1.09)),
+        _StubTerm([c2, o], _StubType(k=553.0, req=0.945)),
+        _StubTerm([o, h], _StubType(k=553.0, req=0.9572)),
+    ]
+    typed.angles = [
+        _StubTerm([c1, c2, o], _StubType(k=50.0, theteq=109.5)),
+        _StubTerm([c2, o, h], _StubType(k=55.0, theteq=108.5)),
+    ]
+    typed.dihedrals = [
+        _StubTerm(
+            [c1, c2, o, h],
+            [_StubType(phi_k=0.156, per=3, phase=0.0)] * 3,
+            improper=False,
+        ),
+        _StubTerm(
+            [h, o, c2, c1], _StubType(phi_k=0.18, per=3, phase=0.0), improper=False
+        ),
+    ]
+    typed.impropers = [
+        _StubTerm(
+            [c2, o, c1, h], _StubType(phi_k=1.1, per=2, phase=180.0), improper=True
+        ),
+    ]
+    pair_lj = [
+        (0.0, 3.5, 0.066),
+        (0.0, 3.5, 0.066),
+        (0.0, 3.12, 0.17),
+        (0.0, 2.5, 0.03),
+    ]
+    return typed, pair_lj
+
+
+def test_coeff_sections_from_typed_stub():
+    """The exporter emits label-keyed coeff sections in LAMMPS real units:
+    Pair Coeffs per atom type, Bond/Angle harmonic entries, Dihedral charmm
+    entries (deduped), Improper cvff entries."""
+    from aiida_lammps.typing import _coeff_sections_from_typed
+
+    typed, pair_lj = _stub_typed()
+    sections = _coeff_sections_from_typed(typed, pair_lj)
+
+    assert sections["Pair Coeffs"] == [
+        "CT 0.066 3.5",
+        "HC 0.03 2.5",
+        "OH 0.17 3.12",
+    ]
+    assert sections["Bond Coeffs"] == [
+        "CT-CT 340 1.09",
+        "CT-OH 553 0.945",
+        "OH-HC 553 0.9572",
+    ]
+    assert sections["Angle Coeffs"] == [
+        "CT-CT-OH 50 109.5",
+        "CT-OH-HC 55 108.5",
+    ]
+    # multi-term dihedrals: one coeff line per Fourier term with per-term labels
+    # (<base>, <base>~2, ...); weight 1.0 on the first term only, so the 1-4
+    # nonbonded is counted exactly once per quartet
+    assert sections["Dihedral Coeffs"] == [
+        "CT-CT-OH-HC 0.156 3 0 1",
+        "CT-CT-OH-HC~2 0.156 3 0 0",
+        "CT-CT-OH-HC~3 0.156 3 0 0",
+        "HC-OH-CT-CT 0.18 3 0 1",
+    ]
+    # periodic improper with phase 180 deg -> cvff d = -1
+    assert sections["Improper Coeffs"] == ["CT-OH-CT-HC 1.1 -1 2"]
+
+    # round-trips through the standalone parser/renderer
+    from aiida_lammps.typing import extract_coeff_sections, render_coeff_file
+
+    text = render_coeff_file(sections).decode()
+    assert extract_coeff_sections(text) == sections
+
+
+def test_coeff_file_on_potential_node_and_expansion(aiida_profile, stub_backend):
+    """A backend-emitted coeff file becomes the potential node content, and the
+    calc-side expander rewrites ``pair_coeff * * potential.dat ...`` into inline
+    id-keyed commands (remapped through the structure's lammps_type labels)."""
+    from aiida_lammps.validation.renderer import expand_potential_coeff_commands
+
+    coeff = render_coeff_file(
+        {
+            "Pair Coeffs": ["C0 0.086 3.17", "C1 0.03 2.5"],
+            "Bond Coeffs": ["b0 268 1.529"],
+        }
+    )
+    backend = StubBackend(coeff_file=coeff, bonded_types={"bonds": ["b0", "b0", "b0"]})
+    import aiida_lammps.typing as tmod
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setitem(tmod.FORCE_FIELD_BACKENDS, "opls-aa", backend)
+    atoms, bonds = chain_box(1, 4)
+    structure = make_structure(atoms, bonds=bonds)
+    result = lammps_typing(structure=structure)
+    potential = result["potential"]
+    assert potential.read_bytes() == coeff  # coeff file is the node content
+
+    # the stub's per-atom labels are f"{element}{r}" -> C0..C3 for the 4-carbon chain
+    commands = [
+        {"command": "pair_coeff", "args": ["*", "*", "potential.dat", "C"]},
+    ]
+    # bonded label for the single bond kind: set on the node like _typing_impl does
+    btl = potential.base.attributes.get("bonded_type_labels")
+    expanded = expand_potential_coeff_commands(
+        commands, potential, result["structure"], "potential.dat"
+    )
+    pair_entries = [e for e in expanded if e["command"] == "pair_coeff"]
+    assert len(pair_entries) == 2  # one inline pair_coeff per Pair Coeffs entry
+    assert all(len(e["args"]) == 4 for e in pair_entries)  # i i eps sigma
+    # ids are the structure.dat type ids of the labels (first-appearance order)
+    from aiida_lammps.parsers.utils import lammps_type_label_to_id_map
+
+    id_of = lammps_type_label_to_id_map(result["structure"], list(potential.species))
+    assert pair_entries[0]["args"][:2] == [str(id_of["C0"])] * 2
+    assert pair_entries[1]["args"][:2] == [str(id_of["C1"])] * 2
+    bond_entries = [e for e in expanded if e["command"] == "bond_coeff"]
+    assert len(bond_entries) == 1
+    bond_label_to_id = {label: int(tid) for tid, label in btl["bonds"].items()}
+    assert bond_entries[0]["args"][0] == str(bond_label_to_id["b0"])
+    # bond_style harmonic auto-injected before the first coeff command
+    first_coeff = next(
+        i for i, e in enumerate(expanded) if e["command"].endswith("_coeff")
+    )
+    assert expanded[first_coeff - 1] == {"command": "bond_style", "args": ["harmonic"]}
+    monkeypatch.undo()
+
+
+def test_expand_potential_coeff_commands_requires_reference(
+    aiida_profile, stub_backend
+):
+    """A coeff-file potential with NO coeff command referencing potential.dat
+    is a hard error (the run would have unset coeffs)."""
+    from aiida.common.exceptions import InputValidationError
+
+    from aiida_lammps.validation.renderer import expand_potential_coeff_commands
+
+    coeff = render_coeff_file(
+        {"Pair Coeffs": ["C0 0.086 3.17"]}
+    )  # label exists on the chain
+    backend = StubBackend(coeff_file=coeff)
+    import aiida_lammps.typing as tmod
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setitem(tmod.FORCE_FIELD_BACKENDS, "opls-aa", backend)
+    atoms, bonds = chain_box(1, 4)
+    structure = make_structure(atoms, bonds=bonds)
+    result = lammps_typing(structure=structure)
+    with pytest.raises(InputValidationError, match="potential.dat"):
+        expand_potential_coeff_commands(
+            [{"command": "run", "args": ["0"]}],
+            result["potential"],
+            result["structure"],
+            "potential.dat",
+        )
+    monkeypatch.undo()
+
+
+def test_move_labelmap_after_read():
+    from aiida_lammps.validation.renderer import move_labelmap_after_read
+
+    commands = [
+        {"command": "units", "args": ["real"]},
+        {"command": "labelmap", "args": ["atom", "1", "CT"]},
+        {"command": "read_data", "args": ["structure.dat"]},
+        {"command": "run", "args": ["0"]},
+    ]
+    out = move_labelmap_after_read(commands)
+    assert [e["command"] for e in out] == [
+        "units",
+        "read_data",
+        "labelmap",
+        "run",
+    ]
