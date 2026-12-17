@@ -1443,6 +1443,139 @@ def _representative_rdkit(structure, atoms, inference):
     return mol
 
 
+def _smirks_label(smirks) -> str:
+    """SMIRKS as a coeff-file-safe label: whitespace is dropped (coeff files are
+    whitespace-tokenized) and ``#`` becomes ``at`` (``#`` starts a comment in
+    LAMMPS data files, and SMIRKS are full of atomic-number ``#``)."""
+    return "".join(str(smirks).split()).replace("#", "at")
+
+
+def _as_quantity_list(value) -> list:
+    """openff parameter attribute as a list (multi-term torsions carry lists)."""
+    try:
+        return list(value)
+    except TypeError:
+        return [value]
+
+
+def _qval(value, unit) -> float:
+    """Quantity -> float in ``unit``; plain numbers pass through."""
+    m_as = getattr(value, "m_as", None)
+    return float(m_as(unit)) if m_as is not None else float(value)
+
+
+def _openff_dihedral_labels(matches) -> list[str] | None:
+    """One LAMMPS dihedral-type label per Fourier term of an OpenFF torsion entry
+    (same ``<smirks>`` / ``<smirks>~2`` scheme as the parmed exporter)."""
+    if not matches:
+        return None
+    base = _smirks_label(matches[0].smirks)
+    n = sum(len(_as_quantity_list(p.k)) for p in matches)
+    return [base] + [f"{base}~{k + 1}" for k in range(1, n)]
+
+
+def _coeff_sections_from_openff(
+    force_field, openff_topology, matches_by_entry
+) -> dict[str, list[str]]:
+    """Label-keyed LAMMPS coeff sections (LAMMPS ``real`` units) from SMIRNOFF
+    parameter matches. Labels are the SMIRKS strings, identical to the
+    ``bonded_types`` labels. Unit conversions (verified against the toolkit's own
+    OpenMM system): bond/angle openmm k == SMIRNOFF k with E = k/2 (x-x0)^2, so
+    LAMMPS harmonic K = k/2 (angles: rad^2 -> deg^2); torsion k is used directly
+    in the charmm form K (1 + cos(n phi - d)) with 1-4 weight 0.0 (OpenFF scales
+    1-4 by 0.5/0.8333 via ``special_bonds amber``)."""
+    from openff.units import unit as off_unit
+
+    sections: dict[str, list[str]] = {}
+    pair: dict[str, tuple[float, float]] = {}
+    vdw = force_field.get_parameter_handler("vdW")
+    for _indices, match in vdw.find_matches(openff_topology).items():
+        p = _match_parameter(match)
+        pair[_smirks_label(p.smirks)] = (
+            _qval(p.epsilon, off_unit.kilocalorie_per_mole),
+            _qval(p.sigma, off_unit.angstrom),
+        )
+    if pair:
+        sections["Pair Coeffs"] = [
+            f"{l} {e:.10g} {s:.10g}" for l, (e, s) in sorted(pair.items())
+        ]
+    bonds: dict[str, tuple[float, float]] = {}
+    for ms in matches_by_entry["bonds"]:
+        for p in ms:
+            bonds[_smirks_label(p.smirks)] = (
+                _qval(p.k, off_unit.kilocalorie_per_mole / off_unit.angstrom**2) / 2.0,
+                _qval(p.length, off_unit.angstrom),
+            )
+    if bonds:
+        sections["Bond Coeffs"] = [
+            f"{l} {k:.10g} {r:.10g}" for l, (k, r) in sorted(bonds.items())
+        ]
+    # LAMMPS angle_style harmonic takes K per radian^2 (theta0 in degrees), so
+    # K = SMIRNOFF k / 2 directly (no rad->deg conversion)
+    angles: dict[str, tuple[float, float]] = {}
+    for ms in matches_by_entry["angles"]:
+        for p in ms:
+            angles[_smirks_label(p.smirks)] = (
+                _qval(p.k, off_unit.kilocalorie_per_mole / off_unit.radian**2) / 2.0,
+                _qval(p.angle, off_unit.degree),
+            )
+    if angles:
+        sections["Angle Coeffs"] = [
+            f"{l} {k:.10g} {th:.10g}" for l, (k, th) in sorted(angles.items())
+        ]
+    # dihedrals: one charmm-style line per Fourier term, per-term labels, weight 0.0
+    dihedrals: dict[str, list[str]] = {}
+    for ms in matches_by_entry["dihedrals"]:
+        labels = _openff_dihedral_labels(ms)
+        if labels is None:
+            continue
+        li = 0
+        for p in ms:
+            ks = _as_quantity_list(p.k)
+            pers = _as_quantity_list(p.periodicity)
+            phases = _as_quantity_list(p.phase)
+            for k_q, per_q, ph_q in zip(ks, pers, phases):
+                label = labels[li]
+                li += 1
+                dihedrals.setdefault(label, []).append(
+                    f"{label} {_qval(k_q, off_unit.kilocalorie_per_mole):.10g} "
+                    f"{int(_qval(per_q, off_unit.dimensionless))} "
+                    f"{_qval(ph_q, off_unit.degree):.10g} 0"
+                )
+    if dihedrals:
+        seen: set[str] = set()
+        lines = []
+        for _l, ls in sorted(dihedrals.items()):
+            for ln in ls:
+                if ln not in seen:
+                    seen.add(ln)
+                    lines.append(ln)
+        sections["Dihedral Coeffs"] = lines
+    impropers: dict[str, list[str]] = {}
+    for ms in matches_by_entry["impropers"]:
+        for p in ms:
+            label = _smirks_label(p.smirks)
+            ks = _as_quantity_list(p.k)
+            pers = _as_quantity_list(p.periodicity)
+            phases = _as_quantity_list(p.phase)
+            for k_q, per_q, ph_q in zip(ks, pers, phases):
+                d = -1 if abs(abs(_qval(ph_q, off_unit.degree)) - 180.0) < 1e-6 else 1
+                impropers.setdefault(label, []).append(
+                    f"{label} {_qval(k_q, off_unit.kilocalorie_per_mole):.10g} {d} "
+                    f"{int(_qval(per_q, off_unit.dimensionless))}"
+                )
+    if impropers:
+        seen: set[str] = set()
+        lines = []
+        for _l, ls in sorted(impropers.items()):
+            for ln in ls:
+                if ln not in seen:
+                    seen.add(ln)
+                    lines.append(ln)
+        sections["Improper Coeffs"] = lines
+    return sections
+
+
 def _backend_openff_smirnoff(
     structure, atoms, inference, ff_name: str = DEFAULT_OPENFF_FORCE_FIELD
 ) -> ForceFieldResult:
@@ -1470,7 +1603,7 @@ def _backend_openff_smirnoff(
     vdw_handler = force_field.get_parameter_handler("vdW")
     for indices, match in vdw_handler.find_matches(openff_topology).items():
         for i in indices:
-            label_by_atom[int(i)] = _match_parameter(match).smirks
+            label_by_atom[int(i)] = _smirks_label(_match_parameter(match).smirks)
     labels = [label_by_atom.get(i) for i in range(molecule.n_atoms)]
 
     try:
@@ -1491,56 +1624,49 @@ def _backend_openff_smirnoff(
                 charge, _sigma, _epsilon = force.getParticleParameters(i)
                 charges[i] = charge / charge.unit  # elementary charges
 
-    # per-entry bonded types from the Bond/Angle/Dihedral/Improper handlers,
-    # aligned with the derived entries of the representative molecule
+    # per-entry matches from the Bonds/Angles/ProperTorsions/ImproperTorsions
+    # handlers, aligned with the derived entries of the representative molecule
     atoms = [int(a) for a in atoms]
     derived = topology.derive_topology(inference.bonds, len(structure.sites))
+    handler_names = {
+        "bonds": "Bonds",
+        "angles": "Angles",
+        "dihedrals": "ProperTorsions",
+        "impropers": "ImproperTorsions",
+    }
+    matches_by_entry: dict[str, list] = {}
     bonded_types: dict[str, list] = {}
-    for kind, handler_name in (
-        ("bonds", "Bond"),
-        ("angles", "Angle"),
-        ("dihedrals", "Dihedral"),
-        ("impropers", "Improper"),
-    ):
-        label_by_key: dict = {}
-        matches = {}
+    for kind, handler_name in handler_names.items():
+        by_key: dict = {}
         with contextlib.suppress(Exception):
             handler = force_field.get_parameter_handler(handler_name)
-            matches = handler.find_matches(openff_topology)
-        for indices, match in matches.items():
-            key = topology.canonical_key(kind, [atoms[int(i)] for i in indices])
-            label_by_key[key] = str(_match_parameter(match).smirks)
+            for indices, match in handler.find_matches(openff_topology).items():
+                key = topology.canonical_key(kind, [atoms[int(i)] for i in indices])
+                by_key.setdefault(key, []).append(_match_parameter(match))
         rep_entries = representative_bonded_entries(inference, derived, kind, atoms)
-        bonded_types[kind] = [
-            label_by_key.get(topology.canonical_key(kind, entry))
+        entry_matches = [
+            by_key.get(topology.canonical_key(kind, entry), [])
             for _global_idx, entry in rep_entries
         ]
+        matches_by_entry[kind] = entry_matches
+        if kind == "dihedrals":
+            # multi-term torsions: one label per Fourier term (see
+            # _openff_dihedral_labels), mirroring the coeff file
+            bonded_types[kind] = [_openff_dihedral_labels(ms) for ms in entry_matches]
+        else:
+            bonded_types[kind] = [
+                (_smirks_label(ms[0].smirks) if ms else None) for ms in entry_matches
+            ]
 
-    # coeff file: extract the * Coeffs sections of the engine's own LAMMPS
-    # export (openff-interchange Interchange.to_lammps); lazy and best effort
+    # coeff file: label-keyed * Coeffs sections built from the SMIRNOFF parameters
+    # (same SMIRKS labels as bonded_types), in LAMMPS real units
     coeff_file = b""
     with contextlib.suppress(Exception):
-        import os
-        import tempfile
-
-        from openff.interchange import Interchange
-
-        try:
-            interchange = Interchange.from_smirnoff(
-                force_field=force_field, topology=openff_topology
-            )
-        except TypeError:
-            interchange = Interchange.from_smirnoff(force_field, openff_topology)
-        fd, path = tempfile.mkstemp(suffix=".data")
-        os.close(fd)
-        try:
-            interchange.to_lammps(path)
-            with open(path, encoding="utf8") as handle:
-                sections = extract_coeff_sections(handle.read())
-            if sections:
-                coeff_file = render_coeff_file(sections)
-        finally:
-            os.unlink(path)
+        sections = _coeff_sections_from_openff(
+            force_field, openff_topology, matches_by_entry
+        )
+        if sections:
+            coeff_file = render_coeff_file(sections)
     return ForceFieldResult(
         np.asarray(labels, dtype=object),
         charges,
@@ -1857,8 +1983,9 @@ register_force_field("smirnoff", _make_openff_backend(DEFAULT_OPENFF_FORCE_FIELD
 register_force_field("sage", _make_openff_backend(DEFAULT_OPENFF_FORCE_FIELD))
 for _v in ("2.3.0", "2.2.1", "2.2.0", "2.1.0", "2.0.0"):
     register_force_field(f"openff-{_v}", _make_openff_backend(f"openff-{_v}"))
-register_force_field("parsley", _make_openff_backend("openff-1.5.1"))
-register_force_field("openff-1.5.1", _make_openff_backend("openff-1.5.1"))
+# Parsley is OpenFF 1.3.0; openff-1.5.1 is not shipped by openff-forcefields
+register_force_field("parsley", _make_openff_backend("openff-1.3.0"))
+register_force_field("openff-1.3.0", _make_openff_backend("openff-1.3.0"))
 
 # Template-based OpenMM XMLs typed DIRECTLY with openmm.app.ForceField (charges are
 # in the XML files; no AmberTools). Proteins, nucleic acids and small molecules

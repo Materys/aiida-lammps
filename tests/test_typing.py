@@ -399,6 +399,7 @@ def test_removed_and_free_form_names_are_rejected(aiida_profile):
         "gaff-bcc",
         "smirnoff-2.2.1",
         "smirnoff:openff-2.2.0",
+        "openff-1.5.1",
         "openff:openff-1.5.1",
         "foyer:oplsaa",
         "foyer:ommff:gaff-2.4.xml",
@@ -524,6 +525,20 @@ def test_openff_smirnoff_ethanol_integration(aiida_profile):
     }
     assert all(labels) and all(l.startswith("[") for l in labels)  # SMIRKS labels
     assert result["potential"].pair_style == "lj/cut/coul/long"
+    # the coeff file carries SMIRKS-labeled sections (labels are sanitized:
+    # whitespace removed, '#' -> 'at', since coeff files are whitespace-tokenized
+    # and '#' starts a comment); multi-term torsions get per-term ~N labels with
+    # 1-4 weight 0 (OpenFF scales 1-4 via special_bonds amber)
+    from aiida_lammps.typing import extract_coeff_sections
+
+    sections = extract_coeff_sections(result["potential"].read_bytes().decode())
+    assert sections["Pair Coeffs"] and sections["Bond Coeffs"]
+    assert sections["Angle Coeffs"] and sections["Dihedral Coeffs"]
+    assert all(
+        " " not in ln.split()[0] and "#" not in ln.split()[0]
+        for ln in sections["Pair Coeffs"]
+    )
+    assert all(ln.split()[-1] == "0" for ln in sections["Dihedral Coeffs"])
 
 
 # ---------------------------------------------------------------------------
@@ -886,7 +901,7 @@ def test_bundled_force_field_registry_static_and_lazy():
         "openff-2.2.0",
         "openff-2.1.0",
         "openff-2.0.0",
-        "openff-1.5.1",
+        "openff-1.3.0",
         "amber19",
         "amber14",
         "charmm36",
