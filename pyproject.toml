@@ -70,7 +70,23 @@ docs = [
 # lazy in aiida_lammps.typing; a missing package only fails typing with a
 # TypingError naming it). Install e.g. into the daemon profile's environment.
 typing = [
-    "foyer",
+    # PyPI foyer 0.7.6 cannot be imported with openmm>=8 (simtk submodules dropped) or
+    # setuptools>=81 (pkg_resources removed) and breaks at runtime on openmm 8's
+    # _SystemData — pin mosdef-hub/foyer main (v1.3.0): openmm-8-native, no
+    # pkg_resources, apply() works on parmed.Structure directly.
+    "foyer @ git+https://github.com/mosdef-hub/foyer@60f19fef895ccecb61a8652fc28dd48ac63a8bec",
+    # foyer and its gmso dependency declare no runtime deps in their pyproject;
+    # these are the ones the import chain actually needs (gmso is git-only):
+    "gmso @ git+https://github.com/mosdef-hub/gmso@536deb283cad63060fd928de6146d878f8958ffd",  # tag 0.18.0
+    "ele",
+    "lark",
+    "lxml",
+    "networkx",
+    "requests",
+    "unyt",
+    "boltons",
+    "symengine",
+    "pydantic",
     "openmm",
     "openmmforcefields",
     "openff-toolkit",
