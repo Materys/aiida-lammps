@@ -136,6 +136,7 @@ class StubBackend:
         pair_style="lj/cut/coul/long",
         coeff_file=b"",
         bonded_types=None,
+        untyped_dihedrals=None,
     ):
         self.calls = []
         self.untyped = set(untyped)
@@ -143,6 +144,7 @@ class StubBackend:
         self.pair_style = pair_style
         self.coeff_file = coeff_file
         self.bonded_types = bonded_types
+        self.untyped_dihedrals = untyped_dihedrals
 
     def __call__(self, structure, atoms, inference):
         atoms = [int(a) for a in atoms]
@@ -159,6 +161,7 @@ class StubBackend:
             "pair_style": self.pair_style,
             "coeff_file": self.coeff_file,
             "bonded_types": self.bonded_types,
+            "untyped_dihedrals": self.untyped_dihedrals,
         }
 
 
@@ -1473,6 +1476,41 @@ def test_expand_weighted_dihedral_rejects_non_charmm_pair_style(aiida_profile):
         expand_potential_coeff_commands(commands, potential, structure, "potential.dat")
 
 
+def test_expand_zero_weight_dihedral_allows_non_charmm_pair_style(aiida_profile):
+    """5-token dihedral coeff lines with ALL-ZERO 1-4 weights (the OPLS/AMBER
+    convention: 1-4 nonbonded is handled via special_bonds, e.g. 'lj 0 0 0.5')
+    do NOT require a lj/charmm pair style — LAMMPS only demands lj/charmm when a
+    weight is non-zero. The preset's special_bonds must be kept, not rewritten
+    to charmm."""
+    from aiida_lammps.validation.renderer import expand_potential_coeff_commands
+
+    coeff = render_coeff_file(
+        {
+            "Pair Coeffs": ["C0 0.086 3.17"],
+            "Dihedral Coeffs": ["d0 1.13 1 0 0.0", "d0 0.2 2 180 0.0"],
+        }
+    )
+    potential = _fake_coeff_potential(
+        coeff, {"dihedrals": {"1": "d0"}}, pair_style="lj/cut/coul/long"
+    )
+    structure = _typed_two_atom_structure()
+    commands = [
+        {"command": "pair_style", "args": ["lj/cut/coul/long", "12", "12"]},
+        {"command": "special_bonds", "args": ["lj", "0", "0", "0.5", "coul", "0", "0", "0.5"]},
+        {"command": "pair_coeff", "args": ["*", "*", "potential.dat", "C"]},
+        {"command": "run", "args": ["0"]},
+    ]
+    expanded = expand_potential_coeff_commands(commands, potential, structure, "potential.dat")
+    by_cmd = {}
+    for e in expanded:
+        by_cmd.setdefault(e["command"], []).append(e)
+    # dihedral_style charmm still set (5-token coeff form), but no error, and the
+    # OPLS special_bonds is preserved (NOT overwritten with charmm)
+    assert by_cmd["dihedral_style"][0]["args"] == ["charmm"]
+    assert by_cmd["special_bonds"][0]["args"] == ["lj", "0", "0", "0.5", "coul", "0", "0", "0.5"]
+    assert by_cmd["pair_style"][0]["args"] == ["lj/cut/coul/long", "12", "12"]
+
+
 def test_avoid_double_integration_excludes_rigid_groups():
     from aiida_lammps.validation.renderer import avoid_double_integration
 
@@ -1512,3 +1550,172 @@ def test_move_labelmap_after_read():
         "labelmap",
         "run",
     ]
+
+
+# ---------------------------------------------------------------------------
+# untyped proper dihedrals: strict by default, allow_untyped_dihedrals drops
+# them from the typed topology (a missing torsion term is zero by the OPLS
+# convention) and records them on the typed structure's 'untyped_dihedrals' extra
+# ---------------------------------------------------------------------------
+
+
+def test_untyped_dihedrals_strict_raises_with_hint(aiida_profile, monkeypatch):
+    """A backend-reported untyped dihedral aborts typing in strict mode, naming
+    the quartet and the allow_untyped_dihedrals escape hatch."""
+    backend = StubBackend(
+        untyped_dihedrals=[{"atoms": [0, 1, 2, 3], "description": "0(C0)-1(C1)-2(C2)-3(C3)"}]
+    )
+    monkeypatch.setitem(FORCE_FIELD_BACKENDS, "opls-aa", backend)
+    atoms, bonds = chain_box(1, 4)  # butane backbone: one proper dihedral 0-1-2-3
+    structure = make_structure(atoms, bonds=bonds)
+
+    with pytest.raises(TypingError) as excinfo:
+        lammps_typing(structure=structure)
+
+    message = str(excinfo.value)
+    assert "proper dihedral" in message
+    assert "0(C0)-1(C1)-2(C2)-3(C3)" in message
+    assert "allow_untyped_dihedrals" in message
+
+
+def test_untyped_dihedrals_allowed_drops_entries_and_records_extra(
+    aiida_profile, monkeypatch
+):
+    """With allow_untyped_dihedrals=True the untyped dihedral entries are removed
+    from the typed structure (so the LAMMPS data file carries no coeff-less
+    dihedral type) and reported on the 'untyped_dihedrals' extra."""
+    backend = StubBackend(
+        untyped_dihedrals=[{"atoms": [0, 1, 2, 3], "description": "0(C0)-1(C1)-2(C2)-3(C3)"}]
+    )
+    monkeypatch.setitem(FORCE_FIELD_BACKENDS, "opls-aa", backend)
+    atoms, bonds = chain_box(1, 4)
+    structure = make_structure(atoms, bonds=bonds)
+
+    result = lammps_typing(structure=structure, allow_untyped_dihedrals=orm.Bool(True))
+
+    typed = result["structure"]
+    # the single derived dihedral 0-1-2-3 was dropped
+    assert typed.get_array("dihedrals").shape == (0, 4)
+    # bonds/angles survive
+    assert typed.get_array("bonds").shape == (3, 2)
+    assert typed.get_array("angles").shape == (2, 3)
+    untyped = typed.get_extra("untyped_dihedrals")
+    assert len(untyped) == 1
+    assert "0(C0)-1(C1)-2(C2)-3(C3)" in untyped[0]
+
+
+def test_untyped_dihedrals_allowed_drops_pair_swapped_quartet(aiida_profile, monkeypatch):
+    """Backends may report the quartet with an end pair internally swapped
+    (e.g. foyer's sorted-pairs key); the drop must still match the derived
+    entry (here the dihedral is 3-2-1-0, reported as 0-1-2-3 swapped)."""
+    backend = StubBackend(
+        untyped_dihedrals=[{"atoms": [1, 0, 2, 3], "description": "1(C1)-0(C0)-2(C2)-3(C3)"}]
+    )
+    monkeypatch.setitem(FORCE_FIELD_BACKENDS, "opls-aa", backend)
+    atoms, bonds = chain_box(1, 4)  # butane backbone: one proper dihedral 0-1-2-3
+    structure = make_structure(atoms, bonds=bonds)
+
+    result = lammps_typing(structure=structure, allow_untyped_dihedrals=orm.Bool(True))
+
+    typed = result["structure"]
+    assert typed.get_array("dihedrals").shape == (0, 4)
+    assert len(typed.get_extra("untyped_dihedrals")) == 1
+
+
+MINI_FF_XML = """<ForceField>
+  <AtomTypes>
+    <Type name="C" class="C" element="C" mass="12.011" def="[C]"/>
+  </AtomTypes>
+  <HarmonicBondForce>
+    <Bond class1="C" class2="C" length="0.154" k="300.0"/>
+  </HarmonicBondForce>
+  <HarmonicAngleForce>
+    <Angle class1="C" class2="C" class3="C" angle="1.9" k="50.0"/>
+  </HarmonicAngleForce>
+  <NonbondedForce coulomb14scale="0.5" lj14scale="0.5">
+    <Atom type="C" charge="0.0" sigma="0.34" epsilon="0.36"/>
+  </NonbondedForce>
+</ForceField>
+"""
+
+
+def test_foyer_untyped_dihedral_strict_then_allowed_integration(
+    aiida_profile, monkeypatch, tmp_path
+):
+    """Real Foyer backend with a minimal XML that defines bonds/angles but NO
+    torsion: the butane dihedral is untyped — strict raises, allowed drops it."""
+    pytest.importorskip("foyer")
+    xml = tmp_path / "mini.xml"
+    xml.write_text(MINI_FF_XML)
+    monkeypatch.setitem(
+        FORCE_FIELD_BACKENDS, "opls-aa", typing_mod._make_foyer_backend(str(xml))
+    )
+    atoms, bonds = chain_box(1, 4)
+    structure = make_structure(atoms, bonds=bonds)
+
+    with pytest.raises(TypingError, match="allow_untyped_dihedrals"):
+        lammps_typing(structure=structure)
+
+    result = lammps_typing(structure=structure, allow_untyped_dihedrals=orm.Bool(True))
+    typed = result["structure"]
+    assert typed.get_array("dihedrals").shape == (0, 4)
+    assert len(typed.get_extra("untyped_dihedrals")) == 1
+
+
+# ---------------------------------------------------------------------------
+# coeff-coverage regression: label-bearing types must always get a coeff line
+# ---------------------------------------------------------------------------
+
+
+def test_zero_rb_torsion_gets_zero_coeff_line():
+    """An all-zero Ryckaert-Bellemans torsion type still owns its dihedral type
+    label in the data file — the coeff file must carry a zero line for it,
+    otherwise LAMMPS aborts with "All dihedral coeffs are not set"."""
+    from types import SimpleNamespace as NS
+
+    from aiida_lammps.typing import _coeff_sections_from_typed
+
+    def atom(i, tname):
+        return NS(idx=i, atom_type=NS(name=tname))
+
+    rb_type = NS(c0=0.0, c1=0.0, c2=0.0, c3=0.0, c4=0.0, c5=0.0, smirks=None, name=None, id=None)
+    term = NS(atoms=[atom(0, "C"), atom(1, "C"), atom(2, "C"), atom(3, "C")], type=rb_type)
+    typed = NS(
+        atoms=[atom(i, "C") for i in range(4)],
+        bonds=[],
+        angles=[],
+        dihedrals=[],
+        rb_torsions=[term],
+        impropers=[],
+    )
+    sections = _coeff_sections_from_typed(typed, [(0.0, 3.0, 0.1)] * 4, dihedral_14_weight=0.0)
+    # n and d are integers: dihedral_style charmm rejects '0.0' ("Expected
+    # integer parameter instead of '0.0'")
+    assert sections["Dihedral Coeffs"] == ["C-C-C-C 0 1 0 0"]
+
+
+def test_all_untyped_improper_kind_dropped_from_typed_structure(aiida_profile, monkeypatch):
+    """A bonded kind that a backend reported but left entirely untyped (OPLS
+    defines no impropers) must not appear in the typed structure at all — the
+    data-file writer would otherwise emit a section of default type-1 entries
+    with no coeffs ("All improper coeffs are not set")."""
+    backend = StubBackend(
+        bonded_types={
+            "bonds": ["b0", "b1", "b2"],
+            "angles": ["a0", "a1", "a2"],
+            "dihedrals": [],
+            "impropers": [None],  # provided but untyped -> kind dropped
+        }
+    )
+    monkeypatch.setitem(FORCE_FIELD_BACKENDS, "opls-aa", backend)
+    # branched 4-atom molecule: 3 bonds, 3 angles, 1 improper, no dihedrals
+    atoms = [([0, 0, 0], "C"), ([1, 0, 0], "C"), ([0, 1, 0], "C"), ([0, 0, 1], "C")]
+    bonds = [[0, 1], [0, 2], [0, 3]]
+    structure = make_structure(atoms, bonds=bonds)
+
+    typed = lammps_typing(structure=structure)["structure"]
+
+    imp = typed.get_array("impropers") if "impropers" in typed.get_arraynames() else None
+    assert imp is None or len(imp) == 0
+    assert typed.get_array("bonds").shape == (3, 2)
+    assert typed.get_array("angles").shape == (3, 3)

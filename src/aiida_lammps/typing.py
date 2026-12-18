@@ -99,7 +99,9 @@ from collections.abc import Callable, Mapping
 import contextlib
 from dataclasses import dataclass
 import functools
+import inspect
 import io
+import logging
 import os
 from typing import Any, NamedTuple
 
@@ -147,6 +149,8 @@ COEFF_SECTIONS = (
 
 #: Default force field of the ``lammps.typing`` calcfunction.
 DEFAULT_FORCE_FIELD = "opls-aa"
+
+logger = logging.getLogger(__name__)
 
 #: Fallback pair styles per bundled force field (used when the backend does not
 #: report one).
@@ -198,6 +202,14 @@ class ForceFieldResult:
         per-entry force-field labels for the *representative* molecule, in
         the order of :func:`representative_bonded_entries`. Entries the
         backend cannot type may be ``None`` (they default to type 1).
+    :param untyped_dihedrals: optional list of records
+        ``{'atoms': [i, j, k, l], 'description': str}`` for proper dihedrals of
+        the representative molecule (``atoms`` are GLOBAL structure indices)
+        the force field defines no torsion for. Reported — never silently
+        dropped: :func:`_typing_impl` raises :class:`TypingError` on them unless
+        ``allow_untyped_dihedrals`` is set, in which case the entries are
+        removed from the typed topology (a missing torsion term is zero by the
+        OPLS convention, so no coeff is needed for them).
     """
 
     atom_types: np.ndarray
@@ -206,10 +218,13 @@ class ForceFieldResult:
     pair_style: str = ""
     coeff_file: bytes = b""
     bonded_types: Any = None
+    untyped_dihedrals: Any = None
 
 
 #: A force-field backend: ``backend(structure, atoms, inference)`` called once
 #: per similarity category with the representative molecule's atom indices.
+#: Backends may additionally declare an ``options`` parameter (or ``**kwargs``)
+#: to receive the typing options dict — see :func:`_call_backend`.
 ForceFieldBackend = Callable[
     [orm.StructureData, np.ndarray, topology.MoleculeInference], Any
 ]
@@ -654,6 +669,7 @@ def _normalize_result(raw: Any, n_atoms: int, ff_name: str) -> ForceFieldResult:
             pair_style=raw.get("pair_style") or "",
             coeff_file=raw.get("coeff_file") or b"",
             bonded_types=raw.get("bonded_types"),
+            untyped_dihedrals=raw.get("untyped_dihedrals"),
         )
     else:
         raise TypingError(
@@ -702,6 +718,7 @@ def _normalize_result(raw: Any, n_atoms: int, ff_name: str) -> ForceFieldResult:
         result.pair_style or "",
         bytes(coeff_file),
         bonded_types,
+        untyped_dihedrals=result.untyped_dihedrals,
     )
 
 
@@ -872,8 +889,37 @@ def _water_bonded_types(
     return bonded
 
 
+def _call_backend(
+    backend: ForceFieldBackend,
+    structure: orm.StructureData,
+    atoms: np.ndarray,
+    inference: topology.MoleculeInference,
+    options: dict | None = None,
+) -> Any:
+    """Call a force-field backend, passing ``options`` when it accepts them.
+
+    Backends registered via :func:`register_force_field` keep the historical
+    3-argument signature ``(structure, atoms, inference)``; backends that declare
+    an ``options`` parameter (or ``**kwargs``) additionally receive the typing
+    options dict (currently ``{'allow_untyped_dihedrals': bool}``).
+    """
+    try:
+        params = inspect.signature(backend).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if options and (
+        "options" in params
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    ):
+        return backend(structure, atoms, inference, options=options)
+    return backend(structure, atoms, inference)
+
+
 def _typing_impl(
-    structure: orm.StructureData, ff_name: str, water_model: str | None = None
+    structure: orm.StructureData,
+    ff_name: str,
+    water_model: str | None = None,
+    allow_untyped_dihedrals: bool = False,
 ) -> dict:
     """Implementation of :func:`lammps_typing` (plain function, no process machinery).
 
@@ -881,8 +927,18 @@ def _typing_impl(
     are typed from the bundled :data:`aiida_lammps.water.WATER_MODELS` table and
     the force field is never asked to type them; all other categories go through
     the ``ff_name`` backend as usual.
+
+    When ``allow_untyped_dihedrals`` is False (the default, "strict typing"), any
+    proper dihedral a backend reports as untyped aborts typing with a
+    :class:`TypingError` naming the quartets — bonds and angles are ALWAYS strict
+    (a missing bond/angle means a broken topology). When True, untyped proper
+    dihedrals are treated as zero (the OPLS convention: an untabulated dihedral
+    has no torsional term), removed from the typed topology so the LAMMPS data
+    file omits them, and recorded on the typed structure's ``untyped_dihedrals``
+    extra plus a log warning.
     """
     backend = get_force_field_backend(ff_name)
+    options = {"allow_untyped_dihedrals": bool(allow_untyped_dihedrals)}
 
     # presence of a 'typing' array prevents typing: pass through untouched
     if TYPING_ARRAY in structure.get_arraynames():
@@ -951,6 +1007,12 @@ def _typing_impl(
     molecules_by_category: list[list[int]] = [[] for _ in grouping.representatives]
     for molecule in range(n_molecules):
         molecules_by_category[int(grouping.category_ids[molecule])].append(molecule)
+    # proper dihedrals a backend could not parameterize: canonical entry keys
+    # plus human-readable descriptions (global atom indices)
+    untyped_dihedral_keys: set = set()
+    untyped_dihedral_msgs: list[str] = []
+    # kinds at least one category's backend reported bonded types for
+    provided_kinds: set = set()
     for category, members in enumerate(molecules_by_category):
         rep = int(grouping.representatives[category])
         atoms = inference.components[rep]
@@ -968,8 +1030,28 @@ def _typing_impl(
             )
         else:
             result = _normalize_result(
-                backend(structure, atoms, inference), len(atoms), ff_name
+                _call_backend(backend, structure, atoms, inference, options),
+                len(atoms),
+                ff_name,
             )
+        for rec in result.untyped_dihedrals or []:
+            # backends may report the quartet with the two end-pairs internally
+            # swapped (e.g. foyer's sorted-pairs key); add the canonical key of
+            # every pair-preserving ordering so the drop below matches the
+            # derived entry regardless of ordering
+            a = [int(x) for x in rec["atoms"]]
+            for v in (
+                (a[0], a[1], a[2], a[3]),
+                (a[1], a[0], a[2], a[3]),
+                (a[0], a[1], a[3], a[2]),
+                (a[1], a[0], a[3], a[2]),
+            ):
+                untyped_dihedral_keys.add(topology.canonical_key("dihedrals", v))
+            untyped_dihedral_msgs.append(
+                f"atoms {list(rec['atoms'])}: {rec.get('description', '')}".strip()
+            )
+        if result.bonded_types:
+            provided_kinds.update(result.bonded_types)
         if not potential_file and result.potential_file:
             potential_file = result.potential_file
         if not pair_style and result.pair_style:
@@ -1016,6 +1098,57 @@ def _typing_impl(
                             else _norm_label(label)
                         )
                         bonded_cat[kind][j] = category
+
+    # untyped proper dihedrals: strict by default; when allowed, drop the entries
+    # from the typed topology (a missing torsion term is zero by the OPLS
+    # convention, so the LAMMPS data file must not carry them — a dihedral type
+    # without coeffs aborts LAMMPS at run time with "All dihedral coeffs are not
+    # set")
+    if untyped_dihedral_keys:
+        if not allow_untyped_dihedrals:
+            raise TypingError(
+                f"force field {ff_name!r} could not parameterize "
+                f"{len(untyped_dihedral_msgs)} proper dihedral(s): "
+                f"{'; '.join(untyped_dihedral_msgs)}; the force field defines no "
+                "torsion for these atom-type combinations — pass "
+                "allow_untyped_dihedrals=True to treat untyped dihedrals as zero "
+                "(the OPLS convention), or try 'charmm36' (carbohydrate coverage) or "
+                "'smirnoff' instead"
+            )
+        logger.warning(
+            "force field %r left %d proper dihedral(s) untyped; treating them as "
+            "zero (allow_untyped_dihedrals=True): %s",
+            ff_name,
+            len(untyped_dihedral_msgs),
+            "; ".join(untyped_dihedral_msgs),
+        )
+        entries = np.asarray(kind_entries["dihedrals"])
+        keys = [topology.canonical_key("dihedrals", e) for e in entries]
+        keep = [j for j, k in enumerate(keys) if k not in untyped_dihedral_keys]
+        kind_entries["dihedrals"] = entries[keep]
+        bonded_labels["dihedrals"] = [bonded_labels["dihedrals"][j] for j in keep]
+        bonded_cat["dihedrals"] = [bonded_cat["dihedrals"][j] for j in keep]
+        entry_index["dihedrals"] = {
+            topology.canonical_key("dihedrals", e): i
+            for i, e in enumerate(kind_entries["dihedrals"])
+        }
+
+    # kinds that no category typed at all (e.g. OPLS defines no impropers) must
+    # not produce a data-file section: the writer would emit the default
+    # type-1 entries and LAMMPS would then abort at run time with "All
+    # <kind> coeffs are not set". Kinds whose backend never reported
+    # bonded_types at all (e.g. the GAFF backend) are left alone — their
+    # entries keep the documented all-1 default.
+    for kind in topology.TOPOLOGY_KINDS:
+        entries = kind_entries[kind]
+        if kind not in provided_kinds or entries is None or len(entries) == 0:
+            continue
+        if all(label is None for label in bonded_labels[kind]):
+            ncol = int(np.asarray(entries).shape[1])
+            kind_entries[kind] = np.zeros((0, ncol), dtype=np.int64)
+            bonded_labels[kind] = []
+            bonded_cat[kind] = []
+            entry_index[kind] = {}
 
     # Labels are produced per category (each representative molecule is typed on
     # its own), and backends often reuse generic label strings across molecules
@@ -1162,6 +1295,8 @@ def _typing_impl(
     typed = _build_typed_structure(structure, typing, atom_labels)
     typed.set_array(TYPING_ARRAY, typing)
     typed.set_array(CHARGES_ARRAY, charges)
+    if untyped_dihedral_msgs:
+        typed.set_extra("untyped_dihedrals", untyped_dihedral_msgs)
     typed.set_array(
         topology.MOLECULE_IDS_ARRAY, np.asarray(inference.molecule_ids, dtype=np.int64)
     )
@@ -1188,6 +1323,7 @@ def lammps_typing(
     structure: orm.StructureData,
     force_field: orm.Str = DEFAULT_FORCE_FIELD,
     water_model: orm.Str | None = None,
+    allow_untyped_dihedrals: orm.Bool | None = None,
 ) -> dict:
     """Type a molecular structure with a force field, grouped by similarity.
 
@@ -1205,6 +1341,16 @@ def lammps_typing(
         categories (H2O by topological similarity) are typed from this table
         and the force field is never asked to type them; all other categories
         use ``force_field``.
+    :param allow_untyped_dihedrals: when True, proper dihedrals the force field
+        defines no torsion for are treated as zero (the OPLS convention: an
+        untabulated dihedral has no torsional term) instead of failing typing;
+        they are dropped from the typed topology and recorded on the typed
+        structure's ``untyped_dihedrals`` extra. Default False (strict typing):
+        any untyped proper dihedral raises. Bonds and angles are always strict
+        (a missing bond/angle means a broken topology). Template-based backends
+        (amber*/charmm36/lipid*/water XML via OpenMM) are all-or-nothing per
+        residue and always strict; GAFF via parmchk2 estimates missing terms,
+        so it never reports untyped dihedrals.
     :returns: ``{'structure': typed StructureData, 'potential':
         LammpsPotentialData with the force-field file}``; only ``'structure'``
         (a copy with the typing unchanged) when the input was already typed.
@@ -1223,6 +1369,11 @@ def lammps_typing(
         structure,
         force_field.value,
         water_model=water_model.value if water_model is not None else None,
+        allow_untyped_dihedrals=(
+            bool(allow_untyped_dihedrals.value)
+            if allow_untyped_dihedrals is not None
+            else False
+        ),
     )
 
 
@@ -1655,6 +1806,17 @@ def _coeff_sections_from_typed(
                     f"{label} {float(t.phi_k):.10g} {int(round(t.per))} "
                     f"{float(t.phase):.10g} {weight:.10g}"
                 )
+        # entries whose terms carry no Fourier parameters (e.g. an all-zero
+        # Ryckaert-Bellemans type) still own their type label in the data file
+        # — emit a zero coeff line for the remaining labels, otherwise LAMMPS
+        # aborts at run time with "All dihedral coeffs are not set"
+        while li < len(labels):
+            label = labels[li]
+            weight = dihedral_14_weight if li == 0 else 0.0
+            # n and d must be integers for dihedral_style charmm (LAMMPS
+            # rejects '0.0' with "Expected integer parameter")
+            dihedrals.setdefault(label, []).append(f"{label} 0 1 0 {weight:.10g}")
+            li += 1
     if dihedrals:
         # dedup identical (label, params) lines: several entries may share one type
         seen: set[str] = set()
@@ -1748,21 +1910,21 @@ def _backend_foyer(
     after = {_quartet(d) for d in typed_terms}
     untyped = {q for q in before - after}
     untyped |= {_quartet(d) for d in typed_terms if getattr(d, "type", None) is None}
+    # report untyped proper dihedrals instead of raising: _typing_impl enforces
+    # strict typing (raise) vs allow_untyped_dihedrals (treat as zero) generically
+    untyped_records = []
     if untyped:
         type_of = {
             int(a.idx): str(getattr(a, "type", None) or "?") for a in typed.atoms
         }
         atom_list = [int(a) for a in atoms]
-        described = "; ".join(
-            "-".join(f"{atom_list[q[k]]}({type_of.get(q[k], '?')})" for k in range(4))
-            for q in sorted(untyped)
-        )
-        raise TypingError(
-            f"force field {ff_spec!r} (foyer) could not parameterize {len(untyped)} proper "
-            f"dihedral(s) of the representative molecule (atoms {atom_list}): {described}; "
-            "the force field defines no torsion for these atom-type combinations — try "
-            "'charmm36' (carbohydrate coverage) or 'smirnoff' instead"
-        )
+        for q in sorted(untyped):
+            desc = "-".join(
+                f"{atom_list[q[k]]}({type_of.get(q[k], '?')})" for k in range(4)
+            )
+            untyped_records.append(
+                {"atoms": [atom_list[q[k]] for k in range(4)], "description": desc}
+            )
     labels = [
         # parmed 4.x stores atom.type as a plain str; foyer <=0.7 set an AtomType
         # object — accept both
@@ -1803,6 +1965,7 @@ def _backend_foyer(
         "",  # pair style falls back to _default_pair_style(ff_name)
         coeff_file=coeff_file,
         bonded_types=bonded_types,
+        untyped_dihedrals=untyped_records or None,
     )
 
 
@@ -1977,12 +2140,16 @@ def _coeff_sections_from_openff(
 
 
 def _backend_openff_smirnoff(
-    structure, atoms, inference, ff_name: str = DEFAULT_OPENFF_FORCE_FIELD
+    structure, atoms, inference, ff_name: str = DEFAULT_OPENFF_FORCE_FIELD,
+    options: dict | None = None,
 ) -> ForceFieldResult:
     """Any SMIRNOFF offxml via the OpenFF toolkit (lazy import; ``[typing]`` extra).
 
     ``ff_name`` is any offxml shipped by ``openff-forcefields`` (Sage ``openff-2.x``,
     Parsley ``openff-1.x``, ...) or a path to one; default Sage ``openff-2.1.0``.
+    ``options['allow_untyped_dihedrals']`` relaxes unparameterized proper
+    torsions (zero full-wildcard torsion added to a COPY of the force field) —
+    see :func:`_typing_impl`.
     """
     try:
         from openff.toolkit import Molecule  # noqa: F401
@@ -2001,6 +2168,8 @@ def _backend_openff_smirnoff(
     )
     force_field = _load_openff_force_field(ff_name)
     openff_topology = molecule.to_topology()
+    atoms = [int(a) for a in atoms]
+    derived = topology.derive_topology(inference.bonds, len(structure.sites))
 
     # per-atom vdW SMIRKS label; atoms covered by no match stay None (untyped)
     label_by_atom: dict[int, str] = {}
@@ -2009,29 +2178,10 @@ def _backend_openff_smirnoff(
         for i in indices:
             label_by_atom[int(i)] = _smirks_label(_match_parameter(match).smirks)
     labels = [label_by_atom.get(i) for i in range(molecule.n_atoms)]
-
-    try:
-        system = force_field.create_openmm_system(openff_topology)
-    except Exception as exc:
-        raise TypingError(
-            f"force field {ff_name!r} (smirnoff) could not build the OpenMM system for the "
-            f"representative molecule (atoms {[int(a) for a in atoms]}): {exc}; SMIRNOFF "
-            "assigns partial charges via am1bcc, which needs AmberTools (antechamber) on "
-            "PATH — install it (`conda install -c conda-forge ambertools`) or use a "
-            "charge-in-file force field ('opls-aa', 'amber19', 'charmm36', ...) or "
-            "'gaff2-bcc' instead"
-        ) from exc
-    charges = np.zeros(molecule.n_atoms, dtype=np.float64)
-    for force in system.getForces():
-        if force.__class__.__name__ == "NonbondedForce":
-            for i in range(force.getNumParticles()):
-                charge, _sigma, _epsilon = force.getParticleParameters(i)
-                charges[i] = charge / charge.unit  # elementary charges
+    label_of_global = {atoms[i]: label_by_atom.get(i) for i in range(len(atoms))}
 
     # per-entry matches from the Bonds/Angles/ProperTorsions/ImproperTorsions
     # handlers, aligned with the derived entries of the representative molecule
-    atoms = [int(a) for a in atoms]
-    derived = topology.derive_topology(inference.bonds, len(structure.sites))
     handler_names = {
         "bonds": "Bonds",
         "angles": "Angles",
@@ -2062,6 +2212,70 @@ def _backend_openff_smirnoff(
                 (_smirks_label(ms[0].smirks) if ms else None) for ms in entry_matches
             ]
 
+    # proper dihedrals with no matching SMIRNOFF parameter: in strict mode raise
+    # here with the quartets named (clearer than the raw Unassigned* error that
+    # create_openmm_system would raise); when allow_untyped_dihedrals is set,
+    # patch a COPY of the force field with a zero full-wildcard torsion so the
+    # unmatched dihedrals get a zero barrier (the OPLS convention) and are
+    # reported for the typed structure's 'untyped_dihedrals' extra
+    allow_untyped = bool((options or {}).get("allow_untyped_dihedrals", False))
+    untyped_records = []
+    for (_g, entry), ms in zip(
+        representative_bonded_entries(inference, derived, "dihedrals", atoms),
+        matches_by_entry["dihedrals"],
+    ):
+        if not ms:
+            desc = "-".join(
+                f"{a}({label_of_global.get(a) or '?'})" for a in entry
+            )
+            untyped_records.append({"atoms": [int(a) for a in entry], "description": desc})
+    system_ff = force_field
+    if untyped_records:
+        if not allow_untyped:
+            described = "; ".join(r["description"] for r in untyped_records)
+            raise TypingError(
+                f"force field {ff_name!r} (smirnoff) could not parameterize "
+                f"{len(untyped_records)} proper dihedral(s) of the representative "
+                f"molecule (atoms {atoms}): {described}; the force field defines no "
+                "torsion for these atom-type combinations — allow_untyped_dihedrals=True "
+                "treats them as zero (the OPLS convention), or try 'charmm36' / "
+                "'opls-aa' instead"
+            )
+        import copy
+
+        from openff.toolkit.typing.engines.smirnoff.parameters import ProperTorsionType
+        from openff.units import unit
+
+        system_ff = copy.deepcopy(force_field)  # never mutate the lru-cached FF
+        zero_torsion = ProperTorsionType(
+            smirks="[*:1]~[*:2]~[*:3]~[*:4]",
+            id="untyped-zero",
+            periodicity=[1, 2, 3, 4],
+            phase=[0 * unit.radian] * 4,
+            k=[0 * unit.kilojoule_per_mole] * 4,
+        )
+        system_ff.get_parameter_handler("ProperTorsions").add_parameter(
+            parameter=zero_torsion, allow_duplicate_smirks=True
+        )
+
+    try:
+        system = system_ff.create_openmm_system(openff_topology)
+    except Exception as exc:
+        raise TypingError(
+            f"force field {ff_name!r} (smirnoff) could not build the OpenMM system for the "
+            f"representative molecule (atoms {atoms}): {exc}; SMIRNOFF "
+            "assigns partial charges via am1bcc, which needs AmberTools (antechamber) on "
+            "PATH — install it (`conda install -c conda-forge ambertools`) or use a "
+            "charge-in-file force field ('opls-aa', 'amber19', 'charmm36', ...) or "
+            "'gaff2-bcc' instead"
+        ) from exc
+    charges = np.zeros(molecule.n_atoms, dtype=np.float64)
+    for force in system.getForces():
+        if force.__class__.__name__ == "NonbondedForce":
+            for i in range(force.getNumParticles()):
+                charge, _sigma, _epsilon = force.getParticleParameters(i)
+                charges[i] = charge / charge.unit  # elementary charges
+
     # coeff file: label-keyed * Coeffs sections built from the SMIRNOFF parameters
     # (same SMIRKS labels as bonded_types), in LAMMPS real units
     coeff_file = b""
@@ -2078,6 +2292,7 @@ def _backend_openff_smirnoff(
         "",  # pair style falls back to _default_pair_style(ff_name)
         coeff_file=coeff_file,
         bonded_types=bonded_types,
+        untyped_dihedrals=untyped_records or None,
     )
 
 
@@ -2334,8 +2549,10 @@ def _backend_openmm(structure, atoms, inference, ff_spec: str) -> ForceFieldResu
 
 
 def _make_openff_backend(ff_name: str) -> ForceFieldBackend:
-    def backend(structure, atoms, inference):
-        return _backend_openff_smirnoff(structure, atoms, inference, ff_name=ff_name)
+    def backend(structure, atoms, inference, options=None):
+        return _backend_openff_smirnoff(
+            structure, atoms, inference, ff_name=ff_name, options=options
+        )
 
     return backend
 

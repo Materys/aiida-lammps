@@ -68,6 +68,22 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
             "'opls-aa' for the 'forcefield' preset), falling back to "
             f"{DEFAULT_FORCE_FIELD!r}",
         )
+        spec.input(
+            "typing_allow_untyped_dihedrals",
+            valid_type=orm.Bool,
+            required=False,
+            default=orm.Bool(False),
+            help="Passed as `allow_untyped_dihedrals` to the 'lammps.typing' "
+            "calcfunction. False (default, strict typing): a proper dihedral the "
+            "force field defines no torsion for aborts typing with a TypingError "
+            "naming the quartets. True: such dihedrals are treated as zero (the "
+            "OPLS convention — an untabulated dihedral has no torsional term), "
+            "dropped from the typed topology, and reported on the typed "
+            "structure's 'untyped_dihedrals' extra. Bonds and angles are always "
+            "strict. Only affects backends that can report per-term gaps "
+            "(foyer/OPLS-AA, SMIRNOFF); template-based FFs (charmm36, amber*) are "
+            "all-or-nothing per residue and GAFF estimates missing terms.",
+        )
         spec.outline(
             cls.setup,
             if_(cls.should_type_structure)(cls.run_typing),
@@ -158,10 +174,23 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
                     preset.field_defaults.get("water_model", "opls-tip3p"),
                 )
             )
+        allow_untyped = self.inputs.get("typing_allow_untyped_dihedrals")
+        if allow_untyped is not None:
+            kwargs["allow_untyped_dihedrals"] = orm.Bool(bool(allow_untyped.value))
         result = lammps_typing_module.lammps_typing(
             structure=structure, force_field=force_field, **kwargs
         )
         typed_structure = result["structure"]
+        try:
+            untyped = typed_structure.get_extra("untyped_dihedrals")
+        except (NotExistentAttributeError, AttributeError, KeyError):
+            untyped = None
+        if untyped:
+            self.report(
+                f"lammps.typing left {len(untyped)} proper dihedral(s) untyped "
+                f"(treated as zero, allow_untyped_dihedrals=True): "
+                + "; ".join(str(u) for u in untyped)
+            )
         self.ctx.inputs.structure = typed_structure
         potential = result.get("potential")
         if potential is not None and self.ctx.inputs.get("potential") is None:

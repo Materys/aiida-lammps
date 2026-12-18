@@ -582,6 +582,30 @@ def test_base_workchain_uses_preset_default_force_field(
     assert stub_force_field.calls == [[0, 1, 2]]
 
 
+def test_base_workchain_forwards_allow_untyped_dihedrals(
+    aiida_profile, lammps_code, stub_force_field, stub_calc, monkeypatch
+):
+    """The typing_allow_untyped_dihedrals port (default False = strict typing)
+    is forwarded to the lammps.typing calcfunction as allow_untyped_dihedrals."""
+    port = LammpsBaseWorkChain.spec().inputs["typing_allow_untyped_dihedrals"]
+    assert orm.Bool in (port.valid_type or ())
+    assert not port.required
+    default = port.default
+    assert getattr(default, "value", default) is False
+
+    monkeypatch.setitem(FORCE_FIELD_BACKENDS, "opls-aa", stub_force_field)
+    structure = _water_structure(typed=False)
+    inputs = _wc_inputs(
+        lammps_code, structure, FF_COMMANDS, system={"preset": "forcefield"}
+    )
+    inputs["typing_allow_untyped_dihedrals"] = orm.Bool(True)
+    _outputs, node = run_get_node(LammpsBaseWorkChain, **inputs)
+    assert node.is_finished_ok, getattr(node, "exit_message", None)
+    calcfunctions = _calcfunctions_of(node)
+    assert len(calcfunctions) == 1
+    assert calcfunctions[0].inputs.allow_untyped_dihedrals.value is True
+
+
 def test_base_workchain_uses_custom_preset_default_force_field(
     aiida_profile, lammps_code, stub_force_field, stub_calc, monkeypatch
 ):

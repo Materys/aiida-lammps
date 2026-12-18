@@ -42,6 +42,10 @@ def render_input_in(commands: list[dict[str, Any]]) -> str:
 
 # Commands that must precede read_data/read_restart (LAMMPS requires
 # atom_style etc. to be set before reading the data file).
+# NOTE: min_style is deliberately NOT here — LAMMPS rejects it before the box
+# exists ("Min_style command before simulation box is defined"), and the box is
+# only created by read_data/create_box, so a leading min_style would make
+# ensure_read_data insert read_data too late.
 SETUP_COMMANDS = frozenset(
     {
         "units",
@@ -58,7 +62,6 @@ SETUP_COMMANDS = frozenset(
         "suffix",
         "comm_style",
         "comm_modify",
-        "min_style",
     }
 )
 
@@ -494,12 +497,16 @@ def expand_potential_coeff_commands(
             if entry["command"] == "angle_coeff" and len(entry.get("args") or []) < 5:
                 entry["args"] = [*entry["args"], "0", "0"]
 
-    # 5-token dihedral coeff lines carry an explicit 1-4 weight (charmm form) --
-    # LAMMPS then requires zero 1-4 pair weights, i.e. special_bonds charmm;
-    # reconcile a preset-injected special_bonds (e.g. the rigid/water default
-    # 'amber') or add one when absent
-    dihedral_weighted = "Dihedral Coeffs" in sections and any(
-        len(line.split()) == 5 for line in sections["Dihedral Coeffs"]
+    # 5-token dihedral coeff lines carry an explicit 1-4 weight (charmm form).
+    # Only a NON-ZERO weight makes LAMMPS require a lj/charmm pair style and
+    # special_bonds charmm (the 1-4 nonbonded is then evaluated by the dihedral
+    # itself, using the pair style's lj14/coul14 tables). All-zero weights — the
+    # OPLS/AMBER convention, where 1-4 nonbonded is handled via special_bonds
+    # instead (e.g. 'lj 0 0 0.5 coul 0 0 0.5') — work with ANY pair style, so the
+    # preset's special_bonds must be kept in that case.
+    dihedral_weighted = any(
+        len(line.split()) == 5 and float(line.split()[-1]) != 0.0
+        for line in sections.get("Dihedral Coeffs", [])
     )
     if dihedral_weighted:
         sb = next((e for e in out if e["command"] == "special_bonds"), None)
