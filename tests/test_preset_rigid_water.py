@@ -128,7 +128,11 @@ def test_rigid_water_preset_registered():
     assert preset.atom_style == "full"
     assert preset.requires_bonds is True
     assert preset.requires_typed is True
-    assert preset.pair_style_allow == ("lj/cut/coul/long", "lj/coul/long")
+    assert preset.pair_style_allow == (
+        "lj/cut/coul/long",
+        "lj/coul/long",
+        "lj/charmm/coul/long",
+    )
     assert preset.pair_style_deny == ("mliap",)
     assert preset.allowed_fields == ("preset", "water_model", "special_bonds", "constraints")
     assert preset.default_force_field == "opls-aa"

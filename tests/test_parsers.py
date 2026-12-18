@@ -753,7 +753,7 @@ Atoms # full
 
 1 5 1 0.4 1.0 1.0 1.0
 2 5 1 -0.4 2.0 1.0 1.0 0 0 0
-3 5 2 0.1 13.0 1.0 1.0 1 0 0
+3 5 2 0.1 3.0 1.0 1.0 1 0 0
 4 5 2 -0.1 4.0 1.0 1.0
 
 Bonds
@@ -797,12 +797,54 @@ def test_parse_full_style_data_file_into_typed_structure():
     np.testing.assert_array_equal(out.get_array("dihedral_types"), [1])
     np.testing.assert_array_equal(out.get_array("impropers"), [[1, 0, 2, 3]])
     np.testing.assert_array_equal(out.get_array("improper_types"), [2])
-    # image flags (trailing ints) are not mistaken for coordinates
+    # image flags (trailing ints) are not mistaken for coordinates; for
+    # molecular styles they are applied (unwrapped = x + flag * L), so
+    # atom 3 (x=3.0, flag 1) unwraps to 13.0
     positions = [list(site.position) for site in out.sites]
     assert positions[0] == pytest.approx([1.0, 1.0, 1.0])
     assert positions[1] == pytest.approx([2.0, 1.0, 1.0])
     assert positions[2] == pytest.approx([13.0, 1.0, 1.0])
     assert positions[3] == pytest.approx([4.0, 1.0, 1.0])
+
+
+def test_write_data_unwraps_molecules_across_boundary(aiida_profile):
+    """Molecules straddling a periodic boundary get consistent image flags.
+
+    Without molecule-aware unwrapping, a bond across the box face leaves the
+    two atoms ~L apart in the data file and LAMMPS warns "Inconsistent image
+    flags" (and fix rigid/SHAKE would misbehave). The writer must emit image
+    flags on ALL Atoms lines (read_data requires a uniform token count) and
+    the parser must re-apply them, so bonded geometry round-trips exactly.
+    """
+    import numpy as np
+
+    from aiida_lammps.parsers.utils import (
+        generate_lammps_structure,
+        parse_lammps_data_file,
+    )
+
+    structure = orm.StructureData(cell=[[10.0, 0, 0], [0, 10.0, 0], [0, 0, 10.0]])
+    structure.append_atom(position=[9.8, 5, 5], symbols="C")
+    structure.append_atom(position=[0.2, 5, 5], symbols="C")  # bonded across x face
+    structure.set_array("bonds", np.array([[0, 1]]))
+    structure.set_array("bond_types", np.array([1]))
+    structure.set_array("molecule_ids", np.array([1, 1]))
+    structure.set_array("charges", np.array([0.0, 0.0]))
+
+    content, _ = generate_lammps_structure(structure, "full")
+    atom_lines = [
+        ln
+        for ln in content.splitlines()
+        if ln and ln[0].isdigit() and len(ln.split()) == 10
+    ]
+    assert len(atom_lines) == 2  # both lines carry image flags (uniform format)
+    assert atom_lines[0].split()[-3:] == ["0", "0", "0"]
+    assert atom_lines[1].split()[-3:] == ["1", "0", "0"]  # unwrapped to x=10.2
+
+    out = parse_lammps_data_file(content, structure)
+    pos = np.array([site.position for site in out.sites])
+    # bond length is 0.4 A after round-trip, not 9.6 A
+    assert np.linalg.norm(pos[0] - pos[1]) == pytest.approx(0.4, abs=1e-6)
 
 
 def test_round_trip_full_preserves_typed_arrays():

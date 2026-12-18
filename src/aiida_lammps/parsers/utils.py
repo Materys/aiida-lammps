@@ -217,10 +217,11 @@ def generate_lammps_structure(
         0 = no molecule). Atom-type numbering follows the kinds' 'potential_symbol' property
         order when available (kinds sharing a symbol share one atom type), falling back
         to first-appearance order of the kind names (or the potential's species order when
-        ``type_order`` is given). Image flags (nx ny nz) are appended for atoms lying
-        outside the simulation box, but only for molecular-capable styles
-        (``molecular``/``full``) -- ``atomic``/``charge`` output stays byte-identical to
-        the legacy writer.
+        ``type_order`` is given). For molecular-capable styles (``molecular``/``full``)
+        molecules are unwrapped across periodic boundaries (following the bonds) and
+        image flags (nx ny nz) are appended on every Atoms line whenever any atom
+        carries one -- ``atomic``/``charge`` output stays byte-identical to the legacy
+        writer.
     :type atom_style: str, optional
     :param charge_dict: dictionary with the charge for the particles, defaults to None
         (used when the structure carries no 'charges' array and the kind carries no
@@ -306,6 +307,52 @@ def generate_lammps_structure(
         cell = np.round(cell, round_dp) + 0.0
         positions = np.round(positions, round_dp) + 0.0
 
+    # Image flags for molecular-capable styles: unwrap each molecule across
+    # periodic boundaries (following the bonds) so bonded atoms stay contiguous,
+    # then wrap every position into the box and record the image flags
+    # (nx ny nz). Without this, molecules straddling a box face get
+    # inconsistent image flags and LAMMPS warns "Inconsistent image flags"
+    # (and fix rigid/SHAKE then misbehave). atomic/charge output stays
+    # byte-identical to the legacy writer (no wrapping, no image flags).
+    image_flags = np.zeros((len(positions), 3), dtype=np.int64)
+    if has_molecule:
+        inv_cell = np.linalg.inv(cell)
+        bonds = arrays["bonds"]
+        n = len(positions)
+        offsets = np.zeros((n, 3), dtype=np.int64)
+        if bonds is not None and len(bonds):
+            adj: list[list[int]] = [[] for _ in range(n)]
+            for a, b in np.asarray(bonds, dtype=int)[:, :2]:
+                adj[a].append(b)
+                adj[b].append(a)
+            seen = np.zeros(n, dtype=bool)
+            for seed in range(n):
+                if seen[seed]:
+                    continue
+                seen[seed] = True
+                stack = [seed]
+                while stack:
+                    i = stack.pop()
+                    ui = positions[i] + offsets[i] @ cell
+                    for j in adj[i]:
+                        if seen[j]:
+                            continue
+                        seen[j] = True
+                        # place j within half a box of i's unwrapped position
+                        # (ui already carries i's offset, so this is absolute)
+                        offsets[j] = np.floor(
+                            (ui - positions[j]) @ inv_cell + 0.5
+                        ).astype(np.int64)
+                        stack.append(j)
+            unwrapped = positions + offsets @ cell
+        else:
+            unwrapped = positions
+        image_flags = np.floor(unwrapped @ inv_cell).astype(np.int64)
+        positions = unwrapped - image_flags @ cell
+    # read_data requires a uniform token count on every Atoms line, so image
+    # flags are written on ALL atom lines whenever any atom carries one
+    write_image_flags = bool(has_molecule and image_flags.any())
+
     filestring += f"0.0 {cell[0, 0]:20.10f} xlo xhi\n"
     filestring += f"0.0 {cell[1, 1]:20.10f} ylo yhi\n"
     filestring += f"0.0 {cell[2, 2]:20.10f} zlo zhi\n"
@@ -343,7 +390,6 @@ def generate_lammps_structure(
     else:
         filestring += f"Atoms # {atom_style}\n\n"
 
-    box_lengths = (cell[0, 0], cell[1, 1], cell[2, 2])
     for site_index, (pos, site) in enumerate(zip(positions, structure.sites)):
         type_id = type_key_id_map[_kind_type_key(kind_by_name[site.kind_name])]
 
@@ -367,18 +413,12 @@ def generate_lammps_structure(
                     charge = charge_dict.get(site.kind_name, 0.0)
             line += f" {charge}"
         line += f" {pos[0]:20.10f} {pos[1]:20.10f} {pos[2]:20.10f}"
-        # image flags (nx ny nz) for atoms wrapped out of the box -- only for
-        # molecular-capable styles; atomic/charge stay byte-identical to the
-        # legacy writer (no trailing image flags on the Atoms line)
-        if has_molecule:
-            flags = [
-                int(np.floor(pos[axis] / box_lengths[axis]))
-                if (pos[axis] < 0.0 or pos[axis] >= box_lengths[axis])
-                else 0
-                for axis in range(3)
-            ]
-            if any(flags):
-                line += f" {flags[0]} {flags[1]} {flags[2]}"
+        if write_image_flags:
+            line += (
+                f" {image_flags[site_index, 0]}"
+                f" {image_flags[site_index, 1]}"
+                f" {image_flags[site_index, 2]}"
+            )
         filestring += line + "\n"
 
     if has_topology:
@@ -421,7 +461,7 @@ def parse_lammps_data_file(
     tilt = None
     masses: dict[int, float] = {}
     # (atom id, type id, molecule id or None, charge or None, coords)
-    atoms: list[tuple[int, int, int | None, float | None, list[float]]] = []
+    atoms: list[tuple[int, int, int | None, float | None, list[float], list[int]]] = []
     # section name -> list of (entry type, [atom ids as written in the file])
     topology: dict[str, list[tuple[int, list[int]]]] = {
         section: [] for section in ("bonds", "angles", "dihedrals", "impropers")
@@ -470,9 +510,11 @@ def parse_lammps_data_file(
             #  molecular: id molecule type x y z, full: id molecule type q x y z)
             expected = _ATOM_LINE_FIELDS.get(atom_style, 5)
             fields = len(parts)
+            img = [0, 0, 0]
             if fields >= expected + 3 and all(
                 v.lstrip("+-").isdigit() for v in parts[-3:]
             ):
+                img = [int(v) for v in parts[-3:]]
                 fields = expected
             if fields < expected:
                 i += 1
@@ -489,7 +531,7 @@ def parse_lammps_data_file(
                 charge = float(parts[index])
                 index += 1
             coords = [float(v) for v in parts[fields - 3 : fields]]
-            atoms.append((int(parts[0]), type_id, molecule, charge, coords))
+            atoms.append((int(parts[0]), type_id, molecule, charge, coords, img))
         elif (
             section in topology
             and len(parts) >= 4
@@ -532,7 +574,7 @@ def parse_lammps_data_file(
     else:
         # raw script: synthesize placeholder kinds from the type ids in the file
         kind_order = []
-        for _atom_id, type_id, _mol, _q, _coords in atoms:
+        for _atom_id, type_id, _mol, _q, _coords, _img in atoms:
             name = f"kind{type_id}"
             if name not in kind_order:
                 kind_order.append(name)
@@ -547,11 +589,21 @@ def parse_lammps_data_file(
     for kind in new_kinds:
         structure.append_kind(kind)
     # the box may not be origin-aligned (e.g. after box/relax); shift the
-    # parsed cartesian coordinates so they are relative to the cell origin
+    # parsed cartesian coordinates so they are relative to the cell origin,
+    # then undo the image flags (unwrapped = x + image @ cell) so unwrapped
+    # molecules round-trip exactly
     origin = [box[0], box[2], box[4]]
+    cell_np = np.array(cell, dtype=float)
     id_to_index = {atom_id: index for index, (atom_id, *_rest) in enumerate(atoms)}
-    for _atom_id, type_id, _mol, _q, coords in atoms:
-        coords = [c - o for c, o in zip(coords, origin)]
+    for _atom_id, type_id, _mol, _q, coords, img in atoms:
+        # image flags are only meaningful (and only written by our writer) for
+        # molecular-capable styles; for atomic/charge they stay discarded
+        shift = (
+            np.array(img, dtype=float) @ cell_np
+            if atom_style in _MOLECULAR_STYLES
+            else np.zeros(3)
+        )
+        coords = [c - o + s for c, o, s in zip(coords, origin, shift)]
         if not 1 <= type_id <= len(kind_order):
             raise ValueError(
                 f"Atom type id {type_id} out of range (1..{len(kind_order)}) in data file"

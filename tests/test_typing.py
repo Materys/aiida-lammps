@@ -1364,6 +1364,138 @@ def test_expand_potential_coeff_commands_requires_pair_coeffs(
     monkeypatch.undo()
 
 
+def _fake_coeff_potential(coeff_text, bonded_labels, pair_style="lj/charmm/coul/long"):
+    """A minimal stand-in for a typing-emitted coeff-file potential node."""
+    from types import SimpleNamespace
+
+    from aiida_lammps.typing import KEY_BONDED_TYPE_LABELS
+
+    pot = SimpleNamespace(
+        species=["C"],  # element symbols, as on a typing-produced potential
+        pair_style=pair_style,
+        base=SimpleNamespace(attributes={KEY_BONDED_TYPE_LABELS: bonded_labels}),
+    )
+    pot.read_bytes = lambda: coeff_text  # render_coeff_file returns bytes
+    return pot
+
+
+def _typed_two_atom_structure():
+    kind = orm.Kind(
+        symbols="C",
+        name="C",
+        properties={"lammps_type": "C0", "potential_symbol": "C"},
+    )
+    structure = orm.StructureData(cell=CELL10, pbc=[True, True, True])
+    structure.append_kind(kind)
+    structure.append_atom(position=[1, 1, 1], kind=kind)
+    structure.append_atom(position=[2, 1, 1], kind=kind)
+    structure.set_array("bonds", np.asarray([[0, 1]], dtype=np.int64))
+    return structure
+
+
+def test_expand_charmm_arity_reconciles_styles_and_special_bonds(aiida_profile):
+    """Coeff-file arity drives the style commands: 5-token dihedral lines carry a
+    1-4 weight (charmm form) -> special_bonds charmm; 5-arg angle lines ->
+    angle_style charmm (rewriting a preset-injected harmonic, padding 3-arg
+    angle_coeff lines to 5); 3-token improper lines -> improper_style harmonic."""
+    from aiida_lammps.validation.renderer import expand_potential_coeff_commands
+
+    coeff = render_coeff_file(
+        {
+            "Pair Coeffs": ["C0 0.086 3.17"],
+            "Bond Coeffs": ["b0 268 1.529"],
+            # mixed arity: 3-arg (water-style) + 5-arg charmm line
+            "Angle Coeffs": ["a0 55 104.52", "a1 60 109.5 2.0 1.0"],
+            "Dihedral Coeffs": ["d0 1.13 1 0 1"],
+            "Improper Coeffs": ["i0 50 0"],
+        }
+    )
+    bonded_labels = {
+        "bonds": {"1": "b0"},
+        "angles": {"1": "a0", "2": "a1"},
+        "dihedrals": {"1": "d0"},
+        "impropers": {"1": "i0"},
+    }
+    potential = _fake_coeff_potential(coeff, bonded_labels)
+    structure = _typed_two_atom_structure()
+    commands = [
+        {"command": "pair_style", "args": ["lj/charmm/coul/long", "8.0", "10.0"]},
+        {"command": "angle_style", "args": ["harmonic"]},  # preset-injected
+        {"command": "special_bonds", "args": ["amber"]},  # preset default
+        {"command": "pair_coeff", "args": ["*", "*", "potential.dat", "C"]},
+        {"command": "run", "args": ["0"]},
+    ]
+    expanded = expand_potential_coeff_commands(
+        commands, potential, structure, "potential.dat"
+    )
+    by_cmd: dict[str, list] = {}
+    for e in expanded:
+        by_cmd.setdefault(e["command"], []).append(e)
+    # preset-injected harmonic angle_style rewritten to charmm (5-arg angle lines)
+    assert by_cmd["angle_style"][0]["args"] == ["charmm"]
+    # 3-token improper coeffs -> harmonic improper style
+    assert by_cmd["improper_style"][0]["args"] == ["harmonic"]
+    imp = by_cmd["improper_coeff"]
+    assert len(imp) == 1 and len(imp[0]["args"]) == 3  # type K chi0
+    # weighted (5-token) dihedral lines -> special_bonds charmm (1-4 weight 0)
+    assert by_cmd["special_bonds"][0]["args"] == ["charmm"]
+    # angle_coeff lines: the 5-arg one kept, the 3-arg one padded to 5 (UB 0 0)
+    angle_coeffs = by_cmd["angle_coeff"]
+    assert len(angle_coeffs) == 2
+    assert sorted(len(e["args"]) for e in angle_coeffs) == [5, 5]
+    padded = next(e for e in angle_coeffs if e["args"][-2:] == ["0", "0"])
+    assert padded["args"][1:3] == ["55", "104.52"]
+
+
+def test_expand_weighted_dihedral_rejects_non_charmm_pair_style(aiida_profile):
+    """dihedral_style charmm needs the lj14 tables of a lj/charmm/* pair style;
+    a lj/cut pair style with weighted dihedral coeffs is a validation error."""
+    from aiida.common.exceptions import InputValidationError
+
+    from aiida_lammps.validation.renderer import expand_potential_coeff_commands
+
+    coeff = render_coeff_file(
+        {
+            "Pair Coeffs": ["C0 0.086 3.17"],
+            "Dihedral Coeffs": ["d0 1.13 1 0 1"],
+        }
+    )
+    potential = _fake_coeff_potential(
+        coeff, {"dihedrals": {"1": "d0"}}, pair_style="lj/cut/coul/long"
+    )
+    structure = _typed_two_atom_structure()
+    commands = [
+        {"command": "pair_style", "args": ["lj/cut/coul/long", "10.0"]},
+        {"command": "pair_coeff", "args": ["*", "*", "potential.dat", "C"]},
+        {"command": "run", "args": ["0"]},
+    ]
+    with pytest.raises(InputValidationError, match="lj/charmm"):
+        expand_potential_coeff_commands(commands, potential, structure, "potential.dat")
+
+
+def test_avoid_double_integration_excludes_rigid_groups():
+    from aiida_lammps.validation.renderer import avoid_double_integration
+
+    commands = [
+        {"command": "fix", "args": ["aiida_rigid", "aiida_water", "rigid", "molecule"]},
+        {"command": "fix", "args": ["aiida_md", "all", "nve"]},
+        {"command": "run", "args": ["10"]},
+    ]
+    out = avoid_double_integration(commands)
+    fix_md = next(e for e in out if e["command"] == "fix" and e["args"][0] == "aiida_md")
+    assert fix_md["args"][1] == "aiida_mobile"
+    grp = next(e for e in out if e["command"] == "group")
+    assert grp["args"] == ["aiida_mobile", "subtract", "all", "aiida_water"]
+    # the rigid fix itself is untouched
+    fix_rigid = next(
+        e for e in out if e["command"] == "fix" and e["args"][0] == "aiida_rigid"
+    )
+    assert fix_rigid["args"][1] == "aiida_water"
+    # no rigid fix -> unchanged
+    plain = [{"command": "fix", "args": ["aiida_md", "all", "nve"]}]
+    assert avoid_double_integration(plain) == plain
+
+
 def test_move_labelmap_after_read():
     from aiida_lammps.validation.renderer import move_labelmap_after_read
 

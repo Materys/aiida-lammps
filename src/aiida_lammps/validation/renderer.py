@@ -387,6 +387,10 @@ def expand_potential_coeff_commands(
     angle_is_charmm = "Angle Coeffs" in sections and any(
         len(line.split()) == 5 for line in sections["Angle Coeffs"]
     )
+    # 3-token improper coeffs are harmonic (CHARMM): K chi0 -> improper_style harmonic
+    improper_is_harmonic = "Improper Coeffs" in sections and sections["Improper Coeffs"] and all(
+        len(line.split()) == 3 for line in sections["Improper Coeffs"]
+    )
 
     def expand_section(section: str) -> list[dict[str, Any]]:
         command, kind, _style = SECTION_TO_COMMAND[section]
@@ -482,6 +486,40 @@ def expand_potential_coeff_commands(
         extra = [e for _cmd, entries in missing for e in entries]
         out = [*out[:insert_at], *extra, *out[insert_at:]]
 
+    # charmm angle style takes 5 args (K theta K_ub r_ub): pad every angle_coeff
+    # line to 5 args, including preset-injected literal ones (not only the
+    # expanded file lines handled in expand_section)
+    if angle_is_charmm:
+        for entry in out:
+            if entry["command"] == "angle_coeff" and len(entry.get("args") or []) < 5:
+                entry["args"] = [*entry["args"], "0", "0"]
+
+    # 5-token dihedral coeff lines carry an explicit 1-4 weight (charmm form) --
+    # LAMMPS then requires zero 1-4 pair weights, i.e. special_bonds charmm;
+    # reconcile a preset-injected special_bonds (e.g. the rigid/water default
+    # 'amber') or add one when absent
+    dihedral_weighted = "Dihedral Coeffs" in sections and any(
+        len(line.split()) == 5 for line in sections["Dihedral Coeffs"]
+    )
+    if dihedral_weighted:
+        sb = next((e for e in out if e["command"] == "special_bonds"), None)
+        if sb is None:
+            first_coeff = next(
+                i for i, e in enumerate(out) if e["command"] in COEFF_FILE_COMMANDS
+            )
+            out.insert(first_coeff, {"command": "special_bonds", "args": ["charmm"]})
+        elif list(sb.get("args") or []) != ["charmm"]:
+            sb["args"] = ["charmm"]
+        # dihedral_style charmm needs the lj14 tables, i.e. a lj/charmm pair style
+        ps = next((e for e in out if e["command"] == "pair_style"), None)
+        if ps is not None and not str((ps.get("args") or [""])[0]).startswith("lj/charmm"):
+            raise InputValidationError(
+                "the potential's Dihedral Coeffs use the charmm weight form, which "
+                "requires dihedral_style charmm and therefore a lj/charmm/* pair "
+                f"style (got pair_style {ps.get('args')}); use the potential's "
+                "pair_style, e.g. 'lj/charmm/coul/long <inner> <outer>'"
+            )
+
     # ensure the style commands exist before the first expanded coeff command
     needed_styles: list[tuple[str, list[str]]] = []
     for section, (_cmd, _kind, style) in SECTION_TO_COMMAND.items():
@@ -490,7 +528,17 @@ def expand_potential_coeff_commands(
             # 5-arg angle coeffs carry a Urey-Bradley term -> charmm style
             if section == "Angle Coeffs" and angle_is_charmm:
                 style_cmd, style_args = "angle_style", ["charmm"]
-            if not any(e["command"] == style_cmd for e in out):
+            # 3-token improper coeffs are harmonic (CHARMM) -> harmonic style
+            if section == "Improper Coeffs" and improper_is_harmonic:
+                style_cmd, style_args = "improper_style", ["harmonic"]
+            existing = next((e for e in out if e["command"] == style_cmd), None)
+            if existing is not None:
+                # the coeff arity dictates the style: a preset-injected
+                # angle_style/improper_style with the wrong arity would make
+                # LAMMPS reject the expanded coeff lines -> rewrite it
+                if list(existing.get("args") or []) != style_args:
+                    existing["args"] = list(style_args)
+            else:
                 needed_styles.append((style_cmd, style_args))
     if "Pair Coeffs" in sections and pair_style_args is not None:
         if not any(e["command"] == "pair_style" for e in out):
@@ -506,6 +554,46 @@ def expand_potential_coeff_commands(
         )
         style_entries = [{"command": cmd, "args": args} for cmd, args in needed_styles]
         out = [*out[:first_coeff], *style_entries, *out[first_coeff:]]
+    return out
+
+
+def avoid_double_integration(commands: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the MD integrator fix off the rigid-body groups.
+
+    When a ``fix ... rigid ...`` is present (e.g. the ``rigid/water`` preset's
+    ``fix aiida_rigid <groups> rigid molecule``), an integrator fix on group
+    ``all`` would time-integrate those atoms twice ("One or more atoms are time
+    integrated more than once"). Rewrite such fixes to a generated
+    ``aiida_mobile`` group (``all`` minus the rigid groups).
+    """
+    rigid_groups: list[str] = []
+    for e in commands:
+        args = e.get("args") or []
+        if (
+            e["command"] == "fix"
+            and len(args) >= 3
+            and str(args[2]).startswith("rigid")
+        ):
+            rigid_groups.extend(g for g in str(args[1]).split(",") if g)
+    if not rigid_groups:
+        return commands
+    out: list[dict[str, Any]] = []
+    for e in commands:
+        args = e.get("args") or []
+        if (
+            e["command"] == "fix"
+            and len(args) >= 3
+            and args[1] == "all"
+            and not str(args[2]).startswith("rigid")
+        ):
+            out.append(
+                {
+                    "command": "group",
+                    "args": ["aiida_mobile", "subtract", "all", *rigid_groups],
+                }
+            )
+            e = {"command": "fix", "args": [args[0], "aiida_mobile", *args[2:]]}
+        out.append(e)
     return out
 
 

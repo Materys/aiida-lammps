@@ -1680,6 +1680,10 @@ def _coeff_sections_from_typed(
                     impropers.setdefault(label, []).append(
                         f"{label} {float(t.phi_k):.10g} {d} {int(round(t.per))}"
                     )
+                elif hasattr(t, "psi_k"):  # harmonic (CHARMM): improper_style harmonic
+                    impropers.setdefault(label, []).append(
+                        f"{label} {float(t.psi_k):.10g} {float(t.psi_eq):.10g}"
+                    )
     if impropers:
         seen: set[str] = set()
         lines = []

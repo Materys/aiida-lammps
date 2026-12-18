@@ -38,6 +38,7 @@ from aiida_lammps.validation.presets import (
 )
 from aiida_lammps.validation.renderer import (
     DEFAULT_STRUCTURE_FILENAME,
+    avoid_double_integration,
     ensure_default_dump,
     ensure_molecule_groups,
     ensure_read_data,
@@ -645,6 +646,8 @@ class LammpsBaseCalculation(CalcJob):
         # sit later
         commands = move_pair_modify_after_pair_style(commands)
         commands = move_coeffs_after_styles(commands)
+        # a rigid fix (rigid/water preset) must not share atoms with the MD fix
+        commands = avoid_double_integration(commands)
         # atom-type ids follow the potential's species order when a potential is
         # given, so pair_coeff * * <file> <species> aligns with the numbering
         type_order = (
