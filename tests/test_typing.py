@@ -1292,19 +1292,61 @@ def test_coeff_file_on_potential_node_and_expansion(aiida_profile, stub_backend)
     monkeypatch.undo()
 
 
-def test_expand_potential_coeff_commands_requires_reference(
+def test_expand_potential_coeff_commands_autoinserts_pair_coeff(
     aiida_profile, stub_backend
 ):
-    """A coeff-file potential with NO coeff command referencing potential.dat
-    is a hard error (the run would have unset coeffs)."""
-    from aiida.common.exceptions import InputValidationError
-
+    """A coeff-file potential with Pair Coeffs but NO coeff command referencing
+    potential.dat gets a ``pair_coeff * * potential.dat <species>`` placeholder
+    auto-inserted before the first action command and expanded inline (the
+    auto-typing workchain flow never writes a referencing command itself)."""
     from aiida_lammps.validation.renderer import expand_potential_coeff_commands
 
     coeff = render_coeff_file(
         {"Pair Coeffs": ["C0 0.086 3.17"]}
     )  # label exists on the chain
     backend = StubBackend(coeff_file=coeff)
+    import aiida_lammps.typing as tmod
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setitem(tmod.FORCE_FIELD_BACKENDS, "opls-aa", backend)
+    atoms, bonds = chain_box(1, 4)
+    structure = make_structure(atoms, bonds=bonds)
+    result = lammps_typing(structure=structure)
+    commands = [{"command": "run", "args": ["0"]}]
+    expanded = expand_potential_coeff_commands(
+        commands, result["potential"], result["structure"], "potential.dat"
+    )
+    pair_entries = [e for e in expanded if e["command"] == "pair_coeff"]
+    assert len(pair_entries) == 1  # the single Pair Coeffs entry, expanded inline
+    assert pair_entries[0]["args"][2:] == ["0.086", "3.17"]
+    # expanded in place before the run command (after read_data in the calc)
+    assert expanded[-1] == {"command": "run", "args": ["0"]}
+    # an existing user pair_coeff referencing the file is kept as-is (expanded in place)
+    commands2 = [
+        {"command": "pair_coeff", "args": ["*", "*", "potential.dat", "C"]},
+        {"command": "run", "args": ["0"]},
+    ]
+    expanded2 = expand_potential_coeff_commands(
+        commands2, result["potential"], result["structure"], "potential.dat"
+    )
+    cmds2 = [e["command"] for e in expanded2]
+    assert cmds2.count("pair_coeff") == 1  # user reference expanded in place, no duplicate
+    assert cmds2.index("pair_coeff") < cmds2.index("run")
+    monkeypatch.undo()
+
+
+def test_expand_potential_coeff_commands_requires_pair_coeffs(
+    aiida_profile, stub_backend
+):
+    """A coeff-file potential whose sections carry NO Pair Coeffs and no
+    pair_coeff command referencing potential.dat is still a hard error (the run
+    would have unset pair coeffs)."""
+    from aiida.common.exceptions import InputValidationError
+
+    from aiida_lammps.validation.renderer import expand_potential_coeff_commands
+
+    coeff = render_coeff_file({"Bond Coeffs": ["b0 268 1.529"]})
+    backend = StubBackend(coeff_file=coeff, bonded_types={"bonds": ["b0", "b0", "b0"]})
     import aiida_lammps.typing as tmod
 
     monkeypatch = pytest.MonkeyPatch()

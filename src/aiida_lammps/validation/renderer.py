@@ -239,8 +239,13 @@ def expand_potential_coeff_commands(
     (with a 12.0 cutoff for lj/* styles).
 
     :returns: the rewritten command list.
-    :raises InputValidationError: if the potential carries coeff sections but no
-        coeff command references the potential file, or a label cannot be remapped.
+    :raises InputValidationError: if the potential carries coeff sections without
+        ``Pair Coeffs`` and no ``pair_coeff`` references the potential file (the run
+        would have unset pair coeffs), or a label cannot be remapped. When the coeff
+        file *does* carry pair coeffs but no ``pair_coeff`` references the file, a
+        ``pair_coeff * * <potential_filename> <species...>`` placeholder is inserted
+        automatically (before the first action command, i.e. after ``read_data``) and
+        expanded like a user-written one.
     """
     from aiida.common.exceptions import InputValidationError
 
@@ -314,6 +319,29 @@ def expand_potential_coeff_commands(
             entries.append({"command": command, "args": args})
         return entries
 
+    # Auto-placeholder: the potential file is always written under
+    # ``potential_filename``, so when the coeff file carries Pair Coeffs but no
+    # pair_coeff references it, insert the placeholder where a user-written one
+    # would go (before the first action command, i.e. after read_data) and let
+    # the main loop below expand it inline like any referencing command.
+    has_pair_section = "Pair Coeffs" in sections or "PairIJ Coeffs" in sections
+    pair_references_file = any(
+        entry.get("command") == "pair_coeff"
+        and potential_filename in (entry.get("args") or [])
+        for entry in commands
+    )
+    if has_pair_section and not pair_references_file:
+        species = [str(s) for s in (getattr(potential, "species", None) or [])]
+        placeholder = {
+            "command": "pair_coeff",
+            "args": ["*", "*", potential_filename, *species],
+        }
+        pos = next(
+            (i for i, e in enumerate(commands) if e["command"] in ACTION_COMMANDS),
+            len(commands),
+        )
+        commands = [*commands[:pos], placeholder, *commands[pos:]]
+
     command_to_section = {
         v[0]: k for k, v in SECTION_TO_COMMAND.items() if k != "PairIJ Coeffs"
     }
@@ -338,9 +366,9 @@ def expand_potential_coeff_commands(
     if "pair_coeff" not in referenced:
         raise InputValidationError(
             f"the potential input carries force-field coeff sections but no "
-            f"pair_coeff command references {potential_filename!r}; add e.g. "
-            f"pair_coeff * * {potential_filename} (with the potential's species) — it is "
-            "expanded to inline coeff commands automatically"
+            f"'Pair Coeffs'/'PairIJ Coeffs' section and no pair_coeff command references "
+            f"{potential_filename!r}; the run would have unset pair coeffs — add e.g. "
+            f"pair_coeff * * {potential_filename} (with the potential's species)"
         )
     # sections present but never referenced by a user/platform command (e.g. the
     # platform only auto-adds pair_coeff): emit their inline coeff commands before

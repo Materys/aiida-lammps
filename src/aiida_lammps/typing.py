@@ -932,11 +932,20 @@ def _typing_impl(
     charges = np.zeros(n_atoms, dtype=np.float64)
     potential_file = b""
     pair_style = ""
-    coeff_file = b""
+    # per-category coeff files, merged (with label namespacing, see below)
+    # after the loop: each backend call emits the coeff file of its own
+    # representative's labels, but type ids are global (one id per FF label
+    # across the whole system), so the emitted potential must carry the union
+    category_coeff_files: dict[int, bytes] = {}
     # per-kind global per-entry FF labels (None = not provided by the backend)
     bonded_labels: dict[str, list] = {
         kind: [None] * len(kind_entries[kind]) for kind in topology.TOPOLOGY_KINDS
     }
+    # category each label came from (labels are per-category, see below)
+    bonded_cat: dict[str, list] = {
+        kind: [None] * len(kind_entries[kind]) for kind in topology.TOPOLOGY_KINDS
+    }
+    atom_cat = np.empty(n_atoms, dtype=np.int64)
 
     # one force-field call per similarity category, on the representative
     molecules_by_category: list[list[int]] = [[] for _ in grouping.representatives]
@@ -965,8 +974,8 @@ def _typing_impl(
             potential_file = result.potential_file
         if not pair_style and result.pair_style:
             pair_style = result.pair_style
-        if not coeff_file and result.coeff_file:
-            coeff_file = result.coeff_file
+        if result.coeff_file:
+            category_coeff_files[category] = result.coeff_file
         local_of = {int(a): r for r, a in enumerate(atoms)}
         # back-map the representative's per-atom results to every category member
         for molecule in members:
@@ -974,6 +983,7 @@ def _typing_impl(
             for r in range(len(atoms)):
                 atom = int(mapping[r])
                 atom_labels[atom] = _norm_label(result.atom_types[r])
+                atom_cat[atom] = category
                 charges[atom] = float(result.charges[r])
             # back-map the representative's per-entry bonded-type labels
             if result.bonded_types:
@@ -1005,6 +1015,81 @@ def _typing_impl(
                             if isinstance(label, list)
                             else _norm_label(label)
                         )
+                        bonded_cat[kind][j] = category
+
+    # Labels are produced per category (each representative molecule is typed on
+    # its own), and backends often reuse generic label strings across molecules
+    # (e.g. parmed/openmm name types 'C1', 'O1', ... per structure). The same
+    # string in two categories usually means DIFFERENT force-field types, so a
+    # label that appears in more than one category is namespaced with the
+    # category ('O1~c2') -- this keeps one type id per (category, FF label) and
+    # prevents conflicting coeff lines for a shared label.
+    label_cats: dict[Any, set[int]] = {}
+    for i, label in enumerate(atom_labels):
+        if label is not None:
+            label_cats.setdefault(label, set()).add(int(atom_cat[i]))
+    for kind in topology.TOPOLOGY_KINDS:
+        for j, label in enumerate(bonded_labels[kind]):
+            if label is None or bonded_cat[kind][j] is None:
+                continue
+            for lab in label if isinstance(label, list) else [label]:
+                label_cats.setdefault(lab, set()).add(int(bonded_cat[kind][j]))
+
+    def _eff_label(label, cat) -> Any:
+        if label is None or len(label_cats.get(label, ())) <= 1:
+            return label
+        # '~' not '#': '#' starts a comment in LAMMPS data files / coeff files
+        return f"{label}~c{cat}"
+
+    for i in range(n_atoms):
+        atom_labels[i] = _eff_label(atom_labels[i], int(atom_cat[i]))
+    # per-category raw-label -> effective-label map, used to rewrite the coeff
+    # files' label tokens when merging them below
+    cat_label_map: dict[int, dict[Any, Any]] = {}
+    for category in category_coeff_files:
+        cmap: dict[Any, Any] = {}
+        for raw, cats in label_cats.items():
+            if category in cats:
+                cmap[raw] = _eff_label(raw, category)
+        cat_label_map[category] = cmap
+    for kind in topology.TOPOLOGY_KINDS:
+        for j, label in enumerate(bonded_labels[kind]):
+            if label is None or bonded_cat[kind][j] is None:
+                continue
+            cat = int(bonded_cat[kind][j])
+            if isinstance(label, list):
+                bonded_labels[kind][j] = [_eff_label(l, cat) for l in label]
+            else:
+                bonded_labels[kind][j] = _eff_label(label, cat)
+
+    # merge the per-category coeff files, rewriting label tokens to the
+    # effective (namespaced) labels so each coeff line maps to exactly one id
+    namespaced = any(len(cats) > 1 for cats in label_cats.values())
+    unique_coeff_files = set(category_coeff_files.values())
+    if not namespaced and len(unique_coeff_files) == 1:
+        # single (or identical) coeff file and no cross-category label
+        # collisions: keep the backend bytes verbatim
+        coeff_file = next(iter(unique_coeff_files)) if unique_coeff_files else b""
+    else:
+        coeff_sections: dict[str, list[str]] = {}
+        coeff_seen: dict[str, set[str]] = {}
+        for category, cf in category_coeff_files.items():
+            cmap = cat_label_map[category]
+            for name, entries in extract_coeff_sections(
+                cf.decode("utf-8", errors="replace")
+            ).items():
+                bucket = coeff_sections.setdefault(name, [])
+                seen = coeff_seen.setdefault(name, set())
+                for entry in entries:
+                    tokens = entry.split()
+                    for pos in (0, 1) if name == "PairIJ Coeffs" else (0,):
+                        if pos < len(tokens) and tokens[pos] in cmap:
+                            tokens[pos] = str(cmap[tokens[pos]])
+                    entry = " ".join(tokens)
+                    if entry not in seen:
+                        seen.add(entry)
+                        bucket.append(entry)
+        coeff_file = render_coeff_file(coeff_sections) if coeff_sections else b""
 
     untyped = [i for i, label in enumerate(atom_labels) if label is None]
     if untyped:
@@ -1275,7 +1360,6 @@ def _typed_terms_by_entry(typed, inference, derived, atoms) -> dict[str, list]:
     quartet. ``load_topology`` also materializes 1-4 exception "bonds" — those are
     NOT real connectivity and are excluded here."""
     atoms = [int(a) for a in atoms]
-    local = {a: k for k, a in enumerate(atoms)}
     # note: parmed flags CHARMM wildcard (X-CT-CT-X) torsions as improper=True, so
     # the dihedral term list must include ALL typed.dihedrals, not just the
     # proper ones; Ryckaert-Bellemans torsions (all OPLS-AA torsions via Foyer)
@@ -1292,8 +1376,10 @@ def _typed_terms_by_entry(typed, inference, derived, atoms) -> dict[str, list]:
         by_key: dict = {}
         for term in terms:
             indices = [int(a.idx) for a in _term_atoms(term)]
-            if any(i not in local for i in indices):
-                continue  # term touches an extra particle / foreign atom
+            # indices are LOCAL (typed-structure atom indices); terms touching an
+            # extra particle appended after the real atoms have idx >= len(atoms)
+            if any(i < 0 or i >= len(atoms) for i in indices):
+                continue
             key = topology.canonical_key(kind, [atoms[i] for i in indices])
             by_key.setdefault(key, []).append(term)
         rep_entries = representative_bonded_entries(inference, derived, kind, atoms)

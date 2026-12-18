@@ -545,7 +545,19 @@ class LammpsBaseCalculation(CalcJob):
                 self.inputs.potential, allow_unsafe_potentials=allow_unsafe_potentials
             )
             check_species(self.inputs.potential, self.inputs.structure)
-            if not any(POTENTIAL_FILENAME in e.get("args", []) for e in commands):
+            # a coeff-file potential is auto-referenced by expand_potential_coeff_commands
+            # below (pair_coeff placeholder inserted and expanded inline), so only warn
+            # when the potential carries no coeff sections and nothing references the file
+            from aiida_lammps.typing import extract_coeff_sections
+
+            has_coeff_sections = bool(
+                extract_coeff_sections(
+                    self.inputs.potential.read_bytes().decode("utf-8", errors="replace")
+                )
+            )
+            if not has_coeff_sections and not any(
+                POTENTIAL_FILENAME in e.get("args", []) for e in commands
+            ):
                 self.logger.warning(
                     "'potential' input given but no command references %r; "
                     "the file is written and scanned but unused by LAMMPS",
