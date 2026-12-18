@@ -847,6 +847,38 @@ def test_write_data_unwraps_molecules_across_boundary(aiida_profile):
     assert np.linalg.norm(pos[0] - pos[1]) == pytest.approx(0.4, abs=1e-6)
 
 
+def test_write_data_skips_empty_topology_sections(aiida_profile):
+    """A linear molecule (e.g. CO2) has no dihedrals/impropers: the empty arrays
+    must NOT produce a section header -- LAMMPS read_data rejects a section
+    whose header count is 0 ("Invalid data file section: Dihedrals")."""
+    import numpy as np
+
+    from aiida_lammps.parsers.utils import generate_lammps_structure
+
+    structure = orm.StructureData(cell=[[12.0, 0, 0], [0, 12.0, 0], [0, 0, 12.0]])
+    structure.append_atom(position=[6, 6, 5.0], symbols="O")
+    structure.append_atom(position=[6, 6, 6.16], symbols="C")
+    structure.append_atom(position=[6, 6, 7.32], symbols="O")
+    structure.set_array("bonds", np.array([[0, 1], [1, 2]]))
+    structure.set_array("bond_types", np.array([1, 1]))
+    structure.set_array("angles", np.array([[0, 1, 2]]))
+    structure.set_array("angle_types", np.array([1]))
+    structure.set_array("dihedrals", np.empty((0, 4), dtype=np.int64))
+    structure.set_array("dihedral_types", np.empty((0,), dtype=np.int64))
+    structure.set_array("impropers", np.empty((0, 4), dtype=np.int64))
+    structure.set_array("improper_types", np.empty((0,), dtype=np.int64))
+    structure.set_array("molecule_ids", np.array([1, 1, 1]))
+    structure.set_array("charges", np.array([-0.33, 0.66, -0.33]))
+
+    content, _ = generate_lammps_structure(structure, "full")
+    assert "0 dihedrals" not in content
+    assert "0 impropers" not in content
+    assert "\nDihedrals" not in content
+    assert "\nImpropers" not in content
+    assert "2 bonds" in content and "\nBonds" in content
+    assert "1 angles" in content and "\nAngles" in content
+
+
 def test_round_trip_full_preserves_typed_arrays():
     """parse(write(x)) with atom_style full preserves charges, molecule ids, topology."""
     import numpy as np

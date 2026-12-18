@@ -284,7 +284,10 @@ def generate_lammps_structure(
     if has_topology:
         for _title, count_label, types_label, arr, type_arr, _n in _TOPOLOGY_SECTIONS:
             data = arrays[arr]
-            if data is None:
+            # skip absent AND empty sections: LAMMPS read_data rejects a
+            # section header whose header count is 0 ("Invalid data file
+            # section"), e.g. the empty Dihedrals of a linear molecule
+            if data is None or len(data) == 0:
                 continue
             type_data = arrays[type_arr]
             ntypes = (
@@ -424,7 +427,7 @@ def generate_lammps_structure(
     if has_topology:
         for title, _cl, _tl, arr, type_arr, natoms in _TOPOLOGY_SECTIONS:
             data = arrays[arr]
-            if data is None:
+            if data is None or len(data) == 0:
                 continue
             type_data = arrays[type_arr]
             filestring += f"\n{title}\n\n"
