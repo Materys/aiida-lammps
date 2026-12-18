@@ -16,6 +16,7 @@ from aiida.common.exceptions import ValidationError
 
 DEFAULT_STRUCTURE_FILENAME = "structure.dat"
 DEFAULT_TRAJECTORY_FILENAME = "aiida_trajectory.bin"
+DEFAULT_BONDS_FILENAME = "aiida_bonds.txt"
 DEFAULT_DUMP_EVERY = 100
 
 
@@ -210,6 +211,60 @@ def ensure_default_dump(
         if entry["command"] in ACTION_COMMANDS:
             return [*commands[:i], dump_cmd, *commands[i:]]
     return [*commands, dump_cmd]
+
+
+def ensure_bonds_dump(
+    commands: list[dict[str, Any]],
+    dump_every: int = DEFAULT_DUMP_EVERY,
+    bonds_filename: str = DEFAULT_BONDS_FILENAME,
+) -> list[dict[str, Any]]:
+    """Insert a per-frame bond-topology sidecar dump when the run keeps a live
+    bond list.
+
+    ``compute property/local batom1 batom2 btype`` reads LAMMPS's *current* bond
+    list every step (so it tracks ReaxFF bond-order changes and ``fix
+    bond/create``/``bond/break`` edits alike) and ``dump local`` writes one
+    ``ITEM: TIMESTEP`` block per ``dump_every`` steps (text-only — ``dump local``
+    rejects binary, ``src/dump_local.cpp``). The parser pairs these blocks with
+    the trajectory frames by timestep. Skipped when the user already dumped a
+    bonds file or when the atom style carries no bonds and the pair style is not
+    reaxff (mlip/atomic runs have no bond list at all).
+    """
+    if any(
+        e["command"] == "dump" and len(e["args"]) >= 5 and e["args"][4] == bonds_filename
+        for e in commands
+    ):
+        return commands
+    atom_style = next(
+        (e["args"][0] for e in commands if e["command"] == "atom_style" and e.get("args")),
+        "atomic",
+    )
+    pair_style = next(
+        (e["args"][0] for e in commands if e["command"] == "pair_style" and e.get("args")),
+        "",
+    )
+    has_bond_list = atom_style in ("molecular", "full") or pair_style.split("/")[0] == "reaxff"
+    if not has_bond_list:
+        return commands
+    compute_cmd = {
+        "command": "compute",
+        "args": ["aiida_bonds", "all", "property/local", "batom1", "batom2", "btype"],
+    }
+    dump_cmd = {
+        "command": "dump",
+        "args": [
+            "aiida_bonds",
+            "all",
+            "local",
+            str(dump_every),
+            bonds_filename,
+            "c_aiida_bonds[*]",
+        ],
+    }
+    for i, entry in enumerate(commands):
+        if entry["command"] in ACTION_COMMANDS:
+            return [*commands[:i], compute_cmd, dump_cmd, *commands[i:]]
+    return [*commands, compute_cmd, dump_cmd]
 
 
 def move_labelmap_after_read(commands: list[dict[str, Any]]) -> list[dict[str, Any]]:

@@ -30,6 +30,7 @@ from aiida_lammps.data.binary_trajectory import LammpsBinaryTrajectory
 from aiida_lammps.data.trajectory import LammpsTrajectory
 from aiida_lammps.parsers.parse_raw import parse_outputfile
 from aiida_lammps.parsers.utils import (
+    _type_key_order,
     link_key,
     parse_lammps_data_file,
     script_to_commands,
@@ -194,11 +195,124 @@ class LammpsBaseParser(Parser):
             with self.node.outputs.retrieved.base.repository.open(
                 filename, mode="rb"
             ) as handle:
-                return LammpsBinaryTrajectory(
+                node = LammpsBinaryTrajectory(
                     handle, filename=filename, field_names=field_names
                 )
+            self._attach_type_elements(node)
+            return node
         with self.node.outputs.retrieved.base.repository.open(filename) as handle:
             return LammpsTrajectory(handle, aliases={})
+
+    def _attach_type_elements(self, node: LammpsBinaryTrajectory) -> None:
+        """Record the dump's atom ``type`` id -> element symbol mapping on the node.
+
+        The binary dump stores only integer type ids (no element column), so the
+        element of each atom is lost unless recorded here. The mapping is derived
+        from the calculation's input structure with the exact same type ordering
+        the data-file writer used (``_type_key_order`` with the potential's species
+        order when a potential input is present), so type id ``i`` in the dump is
+        the ``i``-th key, whose kind carries the element symbol.
+        """
+        try:
+            structure = self.node.inputs.structure
+        except Exception:
+            return
+        type_order = None
+        try:
+            if "potential" in self.node.inputs:
+                type_order = list(self.node.inputs.potential.species)
+        except Exception:
+            type_order = None
+        ordered, kind_by_key = _type_key_order(structure, type_order)
+        mapping: dict[str, str] = {}
+        for i, key in enumerate(ordered):
+            kind = kind_by_key.get(key)
+            symbols = list(getattr(kind, "symbols", None) or []) if kind is not None else []
+            mapping[str(i + 1)] = symbols[0] if symbols else str(key)
+        node.base.attributes.set("type_elements", mapping)
+        self._attach_frame_bonds(node)
+
+    def _attach_frame_bonds(self, node: LammpsBinaryTrajectory) -> None:
+        """Attach the per-frame bond topology from the ``aiida_bonds.txt`` sidecar
+        (``dump local`` of ``compute property/local batom1 batom2 btype``, written
+        every dump step) as the ``frame_bonds`` attribute: ``{timestep: [[i, j,
+        bond_type], ...]}`` with 0-based atom indices.
+
+        Atom IDs in the sidecar are LAMMPS 1-based IDs; they are mapped to 0-based
+        indices through the trajectory's own ``id`` column. Missing sidecar (e.g.
+        atomic/MLIP runs, which have no bond list) -> no attribute.
+        """
+        from aiida_lammps.validation.renderer import DEFAULT_BONDS_FILENAME
+
+        retrieved = self.node.outputs.retrieved
+        try:
+            names = retrieved.base.repository.list_object_names()
+        except Exception:
+            names = []
+        if DEFAULT_BONDS_FILENAME not in names:
+            return
+        with retrieved.base.repository.open(DEFAULT_BONDS_FILENAME, mode="rb") as handle:
+            text = handle.read().decode("utf-8", errors="replace")
+
+        # id -> 0-based index, from the first dumped frame's id column
+        try:
+            id_to_idx = {
+                int(a): i for i, a in enumerate(node.get_step(0)["fields"]["id"])
+            }
+        except Exception:
+            id_to_idx = {}
+
+        frame_bonds: dict[str, list] = {}
+        timestep = None
+        columns: list[str] = []
+        in_entries = False
+        for line in text.splitlines():
+            if line.startswith("ITEM: TIMESTEP"):
+                timestep = None
+                in_entries = False
+                continue
+            if line.startswith("ITEM: ENTRIES"):
+                columns = line[len("ITEM: ENTRIES"):].split()
+                in_entries = True
+                continue
+            if line.startswith("ITEM:"):
+                in_entries = False
+                continue
+            parts = line.split()
+            if not parts:
+                continue
+            if timestep is None and len(parts) == 1 and parts[0].lstrip("-").isdigit():
+                timestep = int(parts[0])
+                frame_bonds[str(timestep)] = []
+                continue
+            if timestep is None or not in_entries or not columns:
+                continue
+            # locate batom1/batom2/btype columns by name when the dump spells
+            # them out; dump local of c_aiida_bonds[*] writes plain
+            # c_aiida_bonds[1..3] columns, optionally preceded by an entry index
+            def col(name_part: str) -> int | None:
+                for ci, cname in enumerate(columns):
+                    if name_part in cname:
+                        return ci
+                return None
+            c1, c2, c3 = col("batom1"), col("batom2"), col("btype")
+            if c1 is None or c2 is None or c3 is None:
+                # dump local prepends an entry-index column unless the first
+                # column is already a c_/v_/f_ reference
+                base = 0 if columns[0].lower().startswith(("c_", "v_", "f_", "d_")) else 1
+                c1, c2, c3 = base, base + 1, base + 2
+            if max(c1, c2, c3) >= len(parts):
+                continue
+            try:
+                b1, b2, bt = int(parts[c1]), int(parts[c2]), int(parts[c3])
+            except ValueError:
+                continue
+            i, j = id_to_idx.get(b1), id_to_idx.get(b2)
+            if i is None or j is None:
+                continue
+            frame_bonds[str(timestep)].append([i, j, bt])
+        if frame_bonds:
+            node.base.attributes.set("frame_bonds", frame_bonds)
 
     def _parse_trajectory(
         self, commands: list[dict[str, Any]], list_of_files: list[str]

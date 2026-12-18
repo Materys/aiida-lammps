@@ -39,6 +39,7 @@ from aiida_lammps.validation.presets import (
 from aiida_lammps.validation.renderer import (
     DEFAULT_STRUCTURE_FILENAME,
     avoid_double_integration,
+    ensure_bonds_dump,
     ensure_default_dump,
     ensure_molecule_groups,
     ensure_read_data,
@@ -610,6 +611,8 @@ class LammpsBaseCalculation(CalcJob):
         commands = move_labelmap_after_read(commands)
         dump_every = settings.get("dump_every", 100)
         commands = ensure_default_dump(commands, dump_every=dump_every)
+        # per-frame bond topology sidecar (parsed into the trajectory node)
+        commands = ensure_bonds_dump(commands, dump_every=dump_every)
         # optional 1-atom pre-flight run (off by default)
         if settings.get("preflight_run0", False):
             commands.append({"command": "run", "args": ["0"]})

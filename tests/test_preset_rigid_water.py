@@ -357,6 +357,8 @@ EXPECTED_INPUT_IN = (
     "pair_coeff 2 2 0.0 0.0\n"
     "pair_modify mix geometric\n"
     "dump aiida_traj all custom 100 aiida_trajectory.bin id type x y z\n"
+    "compute aiida_bonds all property/local batom1 batom2 btype\n"
+    "dump aiida_bonds all local 100 aiida_bonds.txt c_aiida_bonds[*]\n"
     "run 100\n"
 )
 

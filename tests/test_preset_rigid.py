@@ -88,6 +88,8 @@ EXPECTED_INPUT_IN = (
     "pair_style lj/cut 2.5\n"
     "pair_coeff * * 0.1 1.0\n"
     "dump aiida_traj all custom 100 aiida_trajectory.bin id type x y z\n"
+    "compute aiida_bonds all property/local batom1 batom2 btype\n"
+    "dump aiida_bonds all local 100 aiida_bonds.txt c_aiida_bonds[*]\n"
     "run 20\n"
 )
 
@@ -546,6 +548,8 @@ EXPECTED_INPUT_IN_MOL_CONSTRAINTS = (
     "pair_style lj/cut 2.5\n"
     "pair_coeff * * 0.1 1.0\n"
     "dump aiida_traj all custom 100 aiida_trajectory.bin id type x y z\n"
+    "compute aiida_bonds all property/local batom1 batom2 btype\n"
+    "dump aiida_bonds all local 100 aiida_bonds.txt c_aiida_bonds[*]\n"
     "run 20\n"
 )
 

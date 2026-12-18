@@ -253,6 +253,8 @@ EXPECTED_ETHANOL_INPUT_IN = (
     "pair_modify mix geometric\n"  # LAMMPS requires pair_modify after pair_style
     "pair_coeff * * potential.dat C O H\n"
     "dump aiida_traj all custom 100 aiida_trajectory.bin id type x y z\n"
+    "compute aiida_bonds all property/local batom1 batom2 btype\n"
+    "dump aiida_bonds all local 100 aiida_bonds.txt c_aiida_bonds[*]\n"
     "run 100\n"
 )
 

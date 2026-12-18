@@ -1,0 +1,161 @@
+"""Tests for the trajectory-node metadata attached at parse time:
+
+- ``type_elements``: dump atom ``type`` id -> element char, from the calc input
+  structure using the writer's ordering (potential species order when present);
+- ``frame_bonds``: per-frame bond topology parsed from the ``aiida_bonds.txt``
+  sidecar (``dump local`` of ``compute property/local batom1 batom2 btype``),
+  with LAMMPS 1-based atom IDs mapped to 0-based indices via the dump's id column.
+"""
+
+from types import SimpleNamespace as NS
+
+from aiida import orm
+
+from aiida_lammps.parsers.base import LammpsBaseParser
+
+
+def _kind(name, symbols):
+    return orm.Kind(name=name, symbols=symbols)
+
+
+def _structure_with_kinds():
+    s = orm.StructureData(cell=[[10, 0, 0], [0, 10, 0], [0, 0, 10]])
+    k_h = _kind("H", ("H",))
+    k_c = _kind("C", ("C",))
+    s.append_kind(k_h)
+    s.append_kind(k_c)
+    s.append_atom(position=[0, 0, 0], symbols="H")
+    s.append_atom(position=[1, 0, 0], symbols="C")
+    s.append_atom(position=[2, 0, 0], symbols="H")
+    return s
+
+
+class _Repo:
+    def __init__(self, files):
+        self._files = files
+
+    def list_object_names(self):
+        return list(self._files)
+
+    def open(self, name, mode="r"):
+        import io
+
+        return io.BytesIO(self._files[name]) if "b" in mode else io.StringIO(
+            self._files[name].decode()
+        )
+
+
+class _Retrieved:
+    def __init__(self, files):
+        self.base = NS(repository=_Repo(files))
+
+
+class _Attrs(dict):
+    def set(self, k, v):
+        self[k] = v
+
+
+class _FakeTrajNode:
+    def __init__(self, ids):
+        self.base = NS(attributes=_Attrs())
+        self._ids = ids
+
+    def get_step(self, i):
+        return {"fields": {"id": self._ids}}
+
+    # attribute setter used by the parser
+    def _set_attr(self, k, v):
+        self.base.attributes[k] = v
+
+
+class _Inputs(dict):
+    def __getattr__(self, k):
+        return self[k]
+
+
+class _Parser(LammpsBaseParser):
+    def __init__(self, structure, retrieved):
+        self._node = NS(
+            inputs=_Inputs(structure=structure),
+            outputs=NS(retrieved=retrieved),
+        )
+
+
+def test_attach_type_elements_uses_structure_order():
+    parser = _Parser(_structure_with_kinds(), _Retrieved({}))
+    node = NS(base=NS(attributes=_Attrs()))
+    parser._attach_type_elements(node)
+    # first-appearance order over sites: H=1, C=2
+    assert node.base.attributes["type_elements"] == {"1": "H", "2": "C"}
+
+
+BONDS_TXT = b"""ITEM: TIMESTEP
+600
+ITEM: NUMBER OF ENTRIES
+2
+ITEM: BOX BOUNDS pp pp pp
+0 10
+0 10
+0 10
+ITEM: ENTRIES index c_aiida_bonds[1] c_aiida_bonds[2] c_aiida_bonds[3]
+1 1 2 1
+2 2 3 1
+ITEM: TIMESTEP
+700
+ITEM: NUMBER OF ENTRIES
+1
+ITEM: BOX BOUNDS pp pp pp
+0 10
+0 10
+0 10
+ITEM: ENTRIES index c_aiida_bonds[1] c_aiida_bonds[2] c_aiida_bonds[3]
+1 1 3 2
+"""
+
+
+def test_attach_frame_bonds_parses_per_timestep_and_maps_ids():
+    parser = _Parser(_structure_with_kinds(), _Retrieved({"aiida_bonds.txt": BONDS_TXT}))
+    # dump id column is 1-based LAMMPS ids [1, 2, 3] -> indices 0, 1, 2
+    node = _FakeTrajNode(ids=[1, 2, 3])
+    parser._attach_frame_bonds(node)
+    fb = node.base.attributes["frame_bonds"]
+    assert fb == {"600": [[0, 1, 1], [1, 2, 1]], "700": [[0, 2, 2]]}
+
+
+def test_attach_frame_bonds_no_entry_index_column():
+    # real `dump local ... c_aiida_bonds[*]` output: ENTRIES lists only the
+    # compute columns (no leading index), rows are "<batom1> <batom2> <btype>"
+    txt = b"""ITEM: TIMESTEP
+0
+ITEM: NUMBER OF ENTRIES
+2
+ITEM: BOX BOUNDS xy xz yz pp pp pp
+0.0 39.0 0.0
+0.0 39.0 0.0
+0.0 39.0 0.0
+ITEM: ENTRIES c_aiida_bonds[1] c_aiida_bonds[2] c_aiida_bonds[3]
+1 2 1
+2 3 2
+ITEM: TIMESTEP
+100
+ITEM: NUMBER OF ENTRIES
+1
+ITEM: BOX BOUNDS xy xz yz pp pp pp
+0.0 39.0 0.0
+0.0 39.0 0.0
+0.0 39.0 0.0
+ITEM: ENTRIES c_aiida_bonds[1] c_aiida_bonds[2] c_aiida_bonds[3]
+1 3 1
+"""
+    parser = _Parser(_structure_with_kinds(), _Retrieved({"aiida_bonds.txt": txt}))
+    node = _FakeTrajNode(ids=[1, 2, 3])
+    parser._attach_frame_bonds(node)
+    fb = node.base.attributes["frame_bonds"]
+    assert fb == {"0": [[0, 1, 1], [1, 2, 2]], "100": [[0, 2, 1]]}
+
+
+def test_attach_frame_bonds_absent_without_sidecar():
+    parser = _Parser(_structure_with_kinds(), _Retrieved({}))
+    node = _FakeTrajNode(ids=[1, 2, 3])
+    parser._attach_frame_bonds(node)
+    assert "frame_bonds" not in node.base.attributes

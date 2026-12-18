@@ -256,6 +256,45 @@ def test_ensure_read_data_and_default_dump():
     assert len([c for c in commands2 if c["command"] == "dump"]) == 1
 
 
+def test_ensure_bonds_dump_injected_for_bond_capable_and_reaxff_only():
+    from aiida_lammps.validation.renderer import ensure_bonds_dump
+
+    def bonds_cmds(cmds):
+        return [c for c in cmds if c["args"] and c["args"][0] == "aiida_bonds" or
+                (c["command"] == "compute" and "aiida_bonds" in c["args"])]
+
+    # molecular/full atom styles get the sidecar, before the first action command
+    for style in ("molecular", "full"):
+        cmds = ensure_bonds_dump(
+            [_cmd("atom_style", style), _cmd("run", "100")], dump_every=50
+        )
+        compute = next(c for c in cmds if c["command"] == "compute")
+        dump = next(c for c in cmds if c["command"] == "dump")
+        assert compute["args"] == ["aiida_bonds", "all", "property/local", "batom1", "batom2", "btype"]
+        assert dump["args"][:5] == ["aiida_bonds", "all", "local", "50", "aiida_bonds.txt"]
+        assert cmds.index(dump) < next(i for i, c in enumerate(cmds) if c["command"] == "run")
+
+    # reaxff keeps a live bond list even under atom_style charge
+    cmds = ensure_bonds_dump(
+        [_cmd("atom_style", "charge"), _cmd("pair_style", "reaxff", "cfile"), _cmd("run", "0")]
+    )
+    assert any(c["command"] == "dump" and c["args"][4] == "aiida_bonds.txt" for c in cmds)
+
+    # atomic / mlip runs have no bond list -> no sidecar
+    for cmds in (
+        [_cmd("atom_style", "atomic"), _cmd("run", "100")],
+        [_cmd("atom_style", "atomic"), _cmd("pair_style", "mliap", "model"), _cmd("run", "100")],
+        [_cmd("run", "100")],
+    ):
+        assert ensure_bonds_dump(cmds) == cmds
+
+    # not duplicated when the user already dumps the bonds file
+    cmds = ensure_bonds_dump(
+        [_cmd("atom_style", "full"), _cmd("dump", "aiida_bonds", "all", "local", "10", "aiida_bonds.txt", "c_x[*]")]
+    )
+    assert len([c for c in cmds if c["command"] == "dump"]) == 1
+
+
 def test_restart_rewrite():
     commands = [
         _cmd("units", "metal"),
