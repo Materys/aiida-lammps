@@ -342,7 +342,6 @@ EXPECTED_INPUT_IN = (
     "bond_style harmonic\n"
     "angle_style harmonic\n"
     "special_bonds amber\n"
-    "pair_modify mix geometric\n"
     "kspace_style pppm 1.0e-4\n"
     "pair_coeff 1 1 0.1521 3.166\n"
     "pair_coeff 2 2 0.0 0.0\n"
@@ -350,6 +349,7 @@ EXPECTED_INPUT_IN = (
     "angle_coeff 1 55 104.52\n"
     "fix aiida_rigid aiida_mol_1 aiida_mol_2 rigid molecule\n"
     "pair_style lj/cut/coul/long 10.0\n"
+    "pair_modify mix geometric\n"  # LAMMPS requires pair_modify after pair_style
     "dump aiida_traj all custom 100 aiida_trajectory.bin id type x y z\n"
     "run 100\n"
 )

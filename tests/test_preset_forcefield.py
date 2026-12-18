@@ -95,9 +95,9 @@ EXPECTED_INPUT_IN = (
     "group aiida_mol_1 molecule 1\n"
     "labelmap atom 1 CT 2 HC\n"
     "special_bonds charmm\n"
-    "pair_modify mix geometric\n"
     "kspace_style pppm 1.0e-4\n"
     "pair_style lj/charmm/coul/long 10.0\n"
+    "pair_modify mix geometric\n"  # LAMMPS requires pair_modify after pair_style
     "pair_coeff * * potential.dat C H\n"
     "dump aiida_traj all custom 100 aiida_trajectory.bin id type x y z\n"
     "run 100\n"
@@ -433,12 +433,13 @@ def test_forcefield_golden_input_in(aiida_profile, lammps_code):
     )
     # ... and the remaining injections follow in preset order after read_data
     assert lines.index("special_bonds charmm") < lines.index(
-        "pair_modify mix geometric"
-    )
-    assert lines.index("pair_modify mix geometric") < lines.index(
         "kspace_style pppm 1.0e-4"
     )
     assert lines.index("kspace_style pppm 1.0e-4") < lines.index(
+        "pair_style lj/charmm/coul/long 10.0"
+    )
+    # LAMMPS requires pair_modify AFTER pair_style, so the mover placed it there
+    assert lines.index("pair_modify mix geometric") > lines.index(
         "pair_style lj/charmm/coul/long 10.0"
     )
     # the FF potential file is written

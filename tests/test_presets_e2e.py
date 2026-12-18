@@ -248,9 +248,9 @@ EXPECTED_ETHANOL_INPUT_IN = (
     "group aiida_mol_1 molecule 1\n"
     "labelmap atom 1 CT 2 OH 3 HC\n"
     "special_bonds charmm\n"
-    "pair_modify mix geometric\n"
     "kspace_style pppm 1.0e-4\n"
     "pair_style lj/charmm/coul/long 10.0\n"
+    "pair_modify mix geometric\n"  # LAMMPS requires pair_modify after pair_style
     "pair_coeff * * potential.dat C O H\n"
     "dump aiida_traj all custom 100 aiida_trajectory.bin id type x y z\n"
     "run 100\n"

@@ -114,6 +114,10 @@ def molecule_group_commands(molecule_ids) -> list[dict[str, Any]]:
     ]
 
 
+#: LAMMPS hard limit on the number of groups (src/group.cpp)
+LAMMPS_MAX_GROUPS = 32
+
+
 def ensure_molecule_groups(
     commands: list[dict[str, Any]], molecule_ids
 ) -> list[dict[str, Any]]:
@@ -126,6 +130,12 @@ def ensure_molecule_groups(
     setup prefix. Identical user-provided ``group`` commands are not duplicated
     (redefining a group name in LAMMPS overwrites the group, so a duplicate
     would be harmless but noisy).
+
+    LAMMPS allows at most :data:`LAMMPS_MAX_GROUPS` groups, so when there are more
+    molecules than that, only the groups actually referenced by name in the
+    command list (e.g. ``aiida_mol_<id>`` entries in a preset's ``constraints``)
+    are emitted; if even those exceed the limit, an ``InputValidationError`` is
+    raised.
     """
     groups = molecule_group_commands(molecule_ids)
     if not groups:
@@ -134,6 +144,24 @@ def ensure_molecule_groups(
     groups = [g for g in groups if render_command(g) not in existing]
     if not groups:
         return commands
+    if len(groups) > LAMMPS_MAX_GROUPS:
+        referenced = {
+            arg
+            for entry in commands
+            for arg in entry.get("args", [])
+            if isinstance(arg, str) and arg.startswith(MOLECULE_GROUP_PREFIX)
+        }
+        groups = [g for g in groups if g["args"][0] in referenced]
+        if not groups:
+            return commands
+        if len(groups) > LAMMPS_MAX_GROUPS:
+            from aiida.common.exceptions import InputValidationError
+
+            raise InputValidationError(
+                f"{len(groups)} molecule groups are referenced by name in the command "
+                f"list but LAMMPS allows at most {LAMMPS_MAX_GROUPS} groups; reference "
+                "fewer molecules (e.g. select a subset via the preset 'constraints')"
+            )
     for i, entry in enumerate(commands):
         if entry["command"] in ("read_data", "read_restart"):
             return [*commands[: i + 1], *groups, *commands[i + 1 :]]
@@ -198,6 +226,31 @@ def move_labelmap_after_read(commands: list[dict[str, Any]]) -> list[dict[str, A
             return [*rest[: i + 1], *labelmaps, *rest[i + 1 :]]
     pos = _setup_prefix_len(rest)
     return [*rest[:pos], *labelmaps, *rest[pos:]]
+
+
+def move_pair_modify_after_pair_style(
+    commands: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Move any ``pair_modify`` commands to just after the first ``pair_style``.
+
+    LAMMPS requires ``pair_modify`` to come after ``pair_style`` ("Pair_modify
+    command before pair_style is defined"), but preset injections land in the
+    setup prefix while a user's ``pair_style`` may sit later in the list.
+    Without a ``pair_style`` command, the pair_modify entries stay where they
+    are (after the read if present, else at the setup prefix).
+    """
+    modifies = [e for e in commands if e["command"] == "pair_modify"]
+    if not modifies:
+        return commands
+    rest = [e for e in commands if e["command"] != "pair_modify"]
+    for i, entry in enumerate(rest):
+        if entry["command"] == "pair_style":
+            return [*rest[: i + 1], *modifies, *rest[i + 1 :]]
+    for i, entry in enumerate(rest):
+        if entry["command"] in ("read_data", "read_restart"):
+            return [*rest[: i + 1], *modifies, *rest[i + 1 :]]
+    pos = _setup_prefix_len(rest)
+    return [*rest[:pos], *modifies, *rest[pos:]]
 
 
 #: coeff commands that may reference the potential file by name
@@ -294,6 +347,12 @@ def expand_potential_coeff_commands(
     if getattr(potential, "pair_style", ""):
         pair_style_args = str(potential.pair_style).split()
 
+    # 5-arg angle coeffs carry a Urey-Bradley term -> angle_style charmm, and all
+    # angle lines must then be 5-arg (LAMMPS rejects shorter ones under charmm)
+    angle_is_charmm = "Angle Coeffs" in sections and any(
+        len(line.split()) == 5 for line in sections["Angle Coeffs"]
+    )
+
     def expand_section(section: str) -> list[dict[str, Any]]:
         command, kind, _style = SECTION_TO_COMMAND[section]
         entries = []
@@ -316,6 +375,8 @@ def expand_potential_coeff_commands(
                     ]
             else:
                 args = [remap_bonded(kind, tokens[0]), *tokens[1:]]
+                if command == "angle_coeff" and angle_is_charmm and len(args) < 5:
+                    args += ["0", "0"]  # pad UB-less angle to the charmm 5-arg form
             entries.append({"command": command, "args": args})
         return entries
 
@@ -392,9 +453,7 @@ def expand_potential_coeff_commands(
         if section in sections and style is not None:
             style_cmd, style_args = style
             # 5-arg angle coeffs carry a Urey-Bradley term -> charmm style
-            if section == "Angle Coeffs" and any(
-                len(line.split()) == 5 for line in sections["Angle Coeffs"]
-            ):
+            if section == "Angle Coeffs" and angle_is_charmm:
                 style_cmd, style_args = "angle_style", ["charmm"]
             if not any(e["command"] == style_cmd for e in out):
                 needed_styles.append((style_cmd, style_args))
