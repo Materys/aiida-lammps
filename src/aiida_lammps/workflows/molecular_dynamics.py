@@ -24,6 +24,7 @@ from typing import Any
 
 from aiida import orm
 
+from aiida_lammps.calculations.base import RESTART_FILENAME
 from aiida_lammps.validation.validator import default_schema_version, load_schema
 from aiida_lammps.workflows.base import LammpsBaseWorkChain
 
@@ -158,6 +159,11 @@ class LammpsMDWorkChain(LammpsBaseWorkChain):
                 if value is not True:
                     args.append(str(value))
             commands.append({"command": "run", "args": args})
+
+        # write a restart file at the end so the run can be continued (walltime
+        # restart via this workchain, or parent_folder/input_restartfile)
+        if not any(c.get("command") == "write_restart" for c in commands):
+            commands.append({"command": "write_restart", "args": [RESTART_FILENAME]})
 
         parameters["commands"] = commands
         self.ctx.inputs.parameters = orm.Dict(parameters)

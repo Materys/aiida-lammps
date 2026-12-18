@@ -339,17 +339,19 @@ EXPECTED_INPUT_IN = (
     "group aiida_mol_1 molecule 1\n"
     "group aiida_mol_2 molecule 2\n"
     "labelmap atom 1 opls-tip3p_O 2 opls-tip3p_H\n"
+    "group aiida_water type 1 2\n"  # type-based water group (scales past 32 groups)
     "bond_style harmonic\n"
     "angle_style harmonic\n"
     "special_bonds amber\n"
     "kspace_style pppm 1.0e-4\n"
-    "pair_coeff 1 1 0.1521 3.166\n"
-    "pair_coeff 2 2 0.0 0.0\n"
     "bond_coeff 1 450 0.9572\n"
     "angle_coeff 1 55 104.52\n"
     "fix aiida_rigid aiida_mol_1 aiida_mol_2 rigid molecule\n"
     "pair_style lj/cut/coul/long 10.0\n"
-    "pair_modify mix geometric\n"  # LAMMPS requires pair_modify after pair_style
+    # pair_coeff must follow pair_style (LAMMPS requirement)
+    "pair_coeff 1 1 0.1521 3.166\n"
+    "pair_coeff 2 2 0.0 0.0\n"
+    "pair_modify mix geometric\n"
     "dump aiida_traj all custom 100 aiida_trajectory.bin id type x y z\n"
     "run 100\n"
 )

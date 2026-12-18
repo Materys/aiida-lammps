@@ -28,7 +28,7 @@ import numpy as np
 from aiida_lammps import topology, water
 from aiida_lammps.data.potential import KIND_LAMMPS_TYPE_KEY
 from aiida_lammps.parsers.utils import atom_type_id_map
-from aiida_lammps.validation.renderer import molecule_group_name
+from aiida_lammps.validation.renderer import LAMMPS_MAX_GROUPS, molecule_group_name
 
 
 def _model_of(preset, system) -> water.WaterModel:
@@ -109,9 +109,16 @@ def water_context(preset, system, structure, potential) -> dict[str, Any]:
     }
     if "constraints" not in (system or {}):
         # default: rigidify exactly the water molecules, leave the solute flexible
-        context["system_constraints"] = [
-            molecule_group_name(m) for m in water.water_molecule_ids(structure, inference)
-        ]
+        water_ids = water.water_molecule_ids(structure, inference)
+        if len(water_ids) > LAMMPS_MAX_GROUPS:
+            # LAMMPS allows at most 32 groups, so per-molecule aiida_mol_<id> groups
+            # cannot cover many waters: rigidify via the single type-based
+            # 'aiida_water' group injected by the preset instead
+            context["system_constraints"] = ["aiida_water"]
+        else:
+            context["system_constraints"] = [
+                molecule_group_name(m) for m in water_ids
+            ]
     return context
 
 

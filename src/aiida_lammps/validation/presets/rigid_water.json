@@ -27,6 +27,15 @@
       ]
     },
     {
+      "command": "group",
+      "args": [
+        "aiida_water",
+        "type",
+        "{water_type_O}",
+        "{water_type_H}"
+      ]
+    },
+    {
       "command": "labelmap",
       "args": [
         "atom",

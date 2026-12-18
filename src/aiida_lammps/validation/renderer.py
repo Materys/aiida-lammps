@@ -257,6 +257,41 @@ def move_pair_modify_after_pair_style(
 COEFF_FILE_COMMANDS = frozenset(
     {"pair_coeff", "bond_coeff", "angle_coeff", "dihedral_coeff", "improper_coeff"}
 )
+#: style command -> coeff command that must follow it (LAMMPS requirement)
+STYLE_TO_COEFF_COMMAND = {
+    "pair_style": "pair_coeff",
+    "bond_style": "bond_coeff",
+    "angle_style": "angle_coeff",
+    "dihedral_style": "dihedral_coeff",
+    "improper_style": "improper_coeff",
+}
+
+
+def move_coeffs_after_styles(commands: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Move any ``*_coeff`` commands that precede their ``*_style`` command to
+    just after the first style command.
+
+    LAMMPS requires e.g. ``pair_coeff`` only after ``pair_style`` ("Pair_coeff
+    command without a pair style"); preset-injected coeff lines can otherwise land
+    before a user-supplied style command.
+    """
+    out = list(commands)
+    for style_cmd, coeff_cmd in STYLE_TO_COEFF_COMMAND.items():
+        coeffs = [e for e in out if e["command"] == coeff_cmd]
+        if not coeffs:
+            continue
+        style_idx = next(
+            (i for i, e in enumerate(out) if e["command"] == style_cmd), None
+        )
+        coeff_idx = next(
+            (i for i, e in enumerate(out) if e["command"] == coeff_cmd), None
+        )
+        if style_idx is None or coeff_idx is None or coeff_idx > style_idx:
+            continue  # already ordered (or no style command to anchor to)
+        rest = [e for e in out if e["command"] != coeff_cmd]
+        style_idx = next(i for i, e in enumerate(rest) if e["command"] == style_cmd)
+        out = [*rest[: style_idx + 1], *coeffs, *rest[style_idx + 1 :]]
+    return out
 #: coeff section name -> (command, bonded kind or None, default style command)
 SECTION_TO_COMMAND = {
     "Pair Coeffs": ("pair_coeff", None, None),

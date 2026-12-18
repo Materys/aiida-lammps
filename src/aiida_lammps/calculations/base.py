@@ -42,6 +42,7 @@ from aiida_lammps.validation.renderer import (
     ensure_molecule_groups,
     ensure_read_data,
     expand_potential_coeff_commands,
+    move_coeffs_after_styles,
     move_labelmap_after_read,
     move_pair_modify_after_pair_style,
     output_filenames,
@@ -639,9 +640,11 @@ class LammpsBaseCalculation(CalcJob):
                 self.inputs.structure,
                 POTENTIAL_FILENAME,
             )
-        # LAMMPS requires pair_modify after pair_style; preset injections land in
-        # the setup prefix, a user pair_style may sit later
+        # LAMMPS requires pair_modify after pair_style and every *_coeff after its
+        # *_style; preset injections land in the setup prefix, a user pair_style may
+        # sit later
         commands = move_pair_modify_after_pair_style(commands)
+        commands = move_coeffs_after_styles(commands)
         # atom-type ids follow the potential's species order when a potential is
         # given, so pair_coeff * * <file> <species> aligns with the numbering
         type_order = (
