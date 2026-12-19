@@ -232,15 +232,85 @@ class LammpsBaseParser(Parser):
         node.base.attributes.set("type_elements", mapping)
         self._attach_frame_bonds(node)
 
+    def _structure_bond_orders(self) -> dict:
+        """(min, max) 0-based atom-index pair -> chemical bond order, from the
+        calculation's input structure named arrays ``bonds`` (M, 2) +
+        ``bond_types`` (M,) (order defaults to 1 when bond_types is absent)."""
+        out: dict = {}
+        try:
+            import numpy as np
+
+            structure = self.node.inputs.structure
+            if not hasattr(structure, "get_arraynames"):
+                return out
+            names = set(structure.get_arraynames())
+            if "bonds" not in names:
+                return out
+            bonds = np.asarray(structure.get_array("bonds"))
+            orders = (
+                np.asarray(structure.get_array("bond_types"))
+                if "bond_types" in names
+                else np.ones(len(bonds), dtype=int)
+            )
+            for (a, b), o in zip(bonds, orders):
+                key = (min(int(a), int(b)), max(int(a), int(b)))
+                out[key] = int(o)
+        except Exception:
+            pass
+        return out
+
+    def _estimate_bond_order(self, i: int, j: int, node: LammpsBinaryTrajectory) -> int:
+        """Geometric bond-order estimate for a pair absent from the input
+        structure (reactive runs): first-frame distance vs the covalent-radii
+        sum, same ratios as the client-side generator (bonds-gen-v2):
+        ratio < 0.78 -> 3, < 0.88 -> 2, else 1. Falls back to 1."""
+        try:
+            from ase.data import atomic_numbers, covalent_radii
+
+            type_elements = node.base.attributes.get("type_elements", {}) or {}
+            fields = node.get_step(0)["fields"]
+            types = fields.get("type")
+            xs = fields.get("xu", fields.get("x", fields.get("xs")))
+            ys = fields.get("yu", fields.get("y", fields.get("ys")))
+            zs = fields.get("zu", fields.get("z", fields.get("zs")))
+            if types is None or xs is None or ys is None or zs is None:
+                return 1
+            sym_i = type_elements.get(str(int(types[i])), "X")
+            sym_j = type_elements.get(str(int(types[j])), "X")
+            zi = atomic_numbers.get(sym_i)
+            zj = atomic_numbers.get(sym_j)
+            if zi is None or zj is None:
+                return 1
+            ri = covalent_radii[zi]
+            rj = covalent_radii[zj]
+            if ri + rj <= 0:
+                return 1
+            d = ((xs[i] - xs[j]) ** 2 + (ys[i] - ys[j]) ** 2 + (zs[i] - zs[j]) ** 2) ** 0.5
+            ratio = d / (ri + rj)
+            if ratio < 0.78:
+                return 3
+            if ratio < 0.88:
+                return 2
+            return 1
+        except Exception:
+            return 1
+
     def _attach_frame_bonds(self, node: LammpsBinaryTrajectory) -> None:
         """Attach the per-frame bond topology from the ``aiida_bonds.txt`` sidecar
         (``dump local`` of ``compute property/local batom1 batom2 btype``, written
         every dump step) as the ``frame_bonds`` attribute: ``{timestep: [[i, j,
-        bond_type], ...]}`` with 0-based atom indices.
+        order], ...]}`` with 0-based atom indices.
 
         Atom IDs in the sidecar are LAMMPS 1-based IDs; they are mapped to 0-based
-        indices through the trajectory's own ``id`` column. Missing sidecar (e.g.
-        atomic/MLIP runs, which have no bond list) -> no attribute.
+        indices through the trajectory's own ``id`` column. The sidecar's third
+        column is the LAMMPS *bond type id* (a force-field parameter index), not a
+        chemical bond order — the proto ``bonds`` contract's third column is the
+        order (1/2/3, 4=ionic) that the renderer draws as single/double/triple.
+        Orders are resolved per pair from the input structure's ``bonds`` /
+        ``bond_types`` named arrays; pairs not present there (bonds created during
+        a reactive run) get a geometric estimate from the first frame's distance
+        using the same ratios as the client-side generator (bonds-gen-v2). Missing
+        sidecar (e.g. atomic/MLIP runs, which have no bond list) -> no attribute.
         """
         from aiida_lammps.validation.renderer import DEFAULT_BONDS_FILENAME
 
@@ -262,6 +332,7 @@ class LammpsBaseParser(Parser):
         except Exception:
             id_to_idx = {}
 
+        order_map = self._structure_bond_orders()
         frame_bonds: dict[str, list] = {}
         timestep = None
         columns: list[str] = []
@@ -310,7 +381,11 @@ class LammpsBaseParser(Parser):
             i, j = id_to_idx.get(b1), id_to_idx.get(b2)
             if i is None or j is None:
                 continue
-            frame_bonds[str(timestep)].append([i, j, bt])
+            key = (min(i, j), max(i, j))
+            order = order_map.get(key)
+            if order is None:
+                order = self._estimate_bond_order(i, j, node)
+            frame_bonds[str(timestep)].append([i, j, order])
         if frame_bonds:
             node.base.attributes.set("frame_bonds", frame_bonds)
 

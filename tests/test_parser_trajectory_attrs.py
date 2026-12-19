@@ -18,7 +18,9 @@ def _kind(name, symbols):
     return orm.Kind(name=name, symbols=symbols)
 
 
-def _structure_with_kinds():
+def _structure_with_kinds(with_bonds=False):
+    import numpy as np
+
     s = orm.StructureData(cell=[[10, 0, 0], [0, 10, 0], [0, 0, 10]])
     k_h = _kind("H", ("H",))
     k_c = _kind("C", ("C",))
@@ -27,6 +29,10 @@ def _structure_with_kinds():
     s.append_atom(position=[0, 0, 0], symbols="H")
     s.append_atom(position=[1, 0, 0], symbols="C")
     s.append_atom(position=[2, 0, 0], symbols="H")
+    if with_bonds:
+        # H0-C1 single, C1-H2 double
+        s.set_array("bonds", np.array([[0, 1], [1, 2]], dtype=np.int64))
+        s.set_array("bond_types", np.array([1, 2], dtype=np.int64))
     return s
 
 
@@ -56,12 +62,13 @@ class _Attrs(dict):
 
 
 class _FakeTrajNode:
-    def __init__(self, ids):
+    def __init__(self, ids, fields=None):
         self.base = NS(attributes=_Attrs())
         self._ids = ids
+        self._fields = fields or {}
 
     def get_step(self, i):
-        return {"fields": {"id": self._ids}}
+        return {"fields": {"id": self._ids, **self._fields}}
 
     # attribute setter used by the parser
     def _set_attr(self, k, v):
@@ -114,12 +121,39 @@ ITEM: ENTRIES index c_aiida_bonds[1] c_aiida_bonds[2] c_aiida_bonds[3]
 
 
 def test_attach_frame_bonds_parses_per_timestep_and_maps_ids():
-    parser = _Parser(_structure_with_kinds(), _Retrieved({"aiida_bonds.txt": BONDS_TXT}))
+    # structure carries bond orders: H0-C1 -> 1, C1-H2 -> 2
+    parser = _Parser(_structure_with_kinds(with_bonds=True), _Retrieved({"aiida_bonds.txt": BONDS_TXT}))
     # dump id column is 1-based LAMMPS ids [1, 2, 3] -> indices 0, 1, 2
     node = _FakeTrajNode(ids=[1, 2, 3])
     parser._attach_frame_bonds(node)
     fb = node.base.attributes["frame_bonds"]
-    assert fb == {"600": [[0, 1, 1], [1, 2, 1]], "700": [[0, 2, 2]]}
+    # the sidecar's 3rd column is the LAMMPS bond TYPE id, not the order: the
+    # order comes from the input structure (0-1 -> 1, 1-2 -> 2); the 0-2 pair is
+    # absent there (reactive-created) -> geometric fallback -> 1 (no positions
+    # in the fake step fields)
+    assert fb == {"600": [[0, 1, 1], [1, 2, 2]], "700": [[0, 2, 1]]}
+
+
+def test_attach_frame_bonds_order_geometric_estimate_for_new_pairs():
+    import numpy as np
+
+    # no structure bonds -> all pairs estimated from frame-0 distances:
+    # C0-C1 at 1.20 A: cov(C)+cov(C) = 1.52, ratio 0.79 -> order 2
+    parser = _Parser(_structure_with_kinds(), _Retrieved({"aiida_bonds.txt": BONDS_TXT}))
+    node = _FakeTrajNode(
+        ids=[1, 2, 3],
+        fields={
+            "type": [1, 1, 1],
+            "x": [0.0, 1.20, 5.0],
+            "y": [0.0, 0.0, 0.0],
+            "z": [0.0, 0.0, 0.0],
+        },
+    )
+    node.base.attributes["type_elements"] = {"1": "C"}
+    parser._attach_frame_bonds(node)
+    fb = node.base.attributes["frame_bonds"]
+    # 0-1 at ratio 0.79 -> 2; 1-2 far apart -> 1; 0-2 far apart -> 1
+    assert fb == {"600": [[0, 1, 2], [1, 2, 1]], "700": [[0, 2, 1]]}
 
 
 def test_attach_frame_bonds_no_entry_index_column():
@@ -151,7 +185,9 @@ ITEM: ENTRIES c_aiida_bonds[1] c_aiida_bonds[2] c_aiida_bonds[3]
     node = _FakeTrajNode(ids=[1, 2, 3])
     parser._attach_frame_bonds(node)
     fb = node.base.attributes["frame_bonds"]
-    assert fb == {"0": [[0, 1, 1], [1, 2, 2]], "100": [[0, 2, 1]]}
+    # no structure bonds and no positions in the fake step -> order defaults to 1
+    # (btype is NOT the order)
+    assert fb == {"0": [[0, 1, 1], [1, 2, 1]], "100": [[0, 2, 1]]}
 
 
 def test_attach_frame_bonds_absent_without_sidecar():
