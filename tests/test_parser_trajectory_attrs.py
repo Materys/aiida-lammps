@@ -195,3 +195,41 @@ def test_attach_frame_bonds_absent_without_sidecar():
     node = _FakeTrajNode(ids=[1, 2, 3])
     parser._attach_frame_bonds(node)
     assert "frame_bonds" not in node.base.attributes
+
+
+REAXFF_BONDS_TXT = b"""# Timestep 0
+#
+# Number of particles 3
+#
+# Max number of bonds per atom 4 with coarse bond order cutoff 0.300
+# Particle connection table and bond orders
+# id type nb id_1...id_nb mol bo_1...bo_nb abo nlp q
+ 1 1 2 2 3 1 1.012 1.995 0.010 0.000 -0.120
+ 2 1 1 1 1 1.005 0.008 0.000 -0.050
+ 3 1 1 1 1 2.001 0.009 0.000 0.170
+#
+# Timestep 100
+#
+# Number of particles 3
+#
+# Particle connection table and bond orders
+# id type nb id_1...id_nb mol bo_1...bo_nb abo nlp q
+ 1 1 1 3 1 0.998 0.010 0.000 -0.120
+ 2 1 0 1 0.000 0.000 -0.050
+ 3 1 1 1 1 1.002 0.009 0.000 0.170
+#
+"""
+
+
+def test_attach_frame_bonds_reaxff_format_with_real_orders():
+    from aiida_lammps.validation.renderer import DEFAULT_REAXFF_BONDS_FILENAME
+
+    parser = _Parser(_structure_with_kinds(), _Retrieved({DEFAULT_REAXFF_BONDS_FILENAME: REAXFF_BONDS_TXT}))
+    node = _FakeTrajNode(ids=[1, 2, 3])
+    parser._attach_frame_bonds(node)
+    fb = node.base.attributes["frame_bonds"]
+    # bo 1.012 -> order 1, bo 1.995 -> order 2; each bond appears once per
+    # endpoint in the file and must be de-duplicated (atom 3's line repeats the
+    # 1-3 bond with bo 2.001 — the first occurrence wins)
+    # ts 100: atom 2 lost its bond (nb=0), atom 1<->3 remains (order 1)
+    assert fb == {"0": [[0, 1, 1], [0, 2, 2]], "100": [[0, 2, 1]]}

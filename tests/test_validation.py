@@ -274,11 +274,23 @@ def test_ensure_bonds_dump_injected_for_bond_capable_and_reaxff_only():
         assert dump["args"][:5] == ["aiida_bonds", "all", "local", "50", "aiida_bonds.txt"]
         assert cmds.index(dump) < next(i for i, c in enumerate(cmds) if c["command"] == "run")
 
-    # reaxff keeps a live bond list even under atom_style charge
+    # reaxff under atom_style charge has NO classic bond list (atom->bond_atom
+    # is null), so compute property/local cannot read it — fix reaxff/bonds is
+    # injected instead (it dumps the live reaxff bond list incl. bond orders)
     cmds = ensure_bonds_dump(
-        [_cmd("atom_style", "charge"), _cmd("pair_style", "reaxff", "cfile"), _cmd("run", "0")]
+        [_cmd("atom_style", "charge"), _cmd("pair_style", "reaxff", "cfile"), _cmd("run", "0")],
+        dump_every=50,
     )
-    assert any(c["command"] == "dump" and c["args"][4] == "aiida_bonds.txt" for c in cmds)
+    fix = next(c for c in cmds if c["command"] == "fix")
+    assert fix["args"] == ["aiida_reaxff_bonds", "all", "reaxff/bonds", "50", "aiida_reaxff_bonds.txt"]
+    assert not any(c["command"] == "compute" for c in cmds)
+    assert cmds.index(fix) < next(i for i, c in enumerate(cmds) if c["command"] == "run")
+    # not duplicated when the user already has a reaxff/bonds fix
+    cmds2 = ensure_bonds_dump(
+        [_cmd("atom_style", "charge"), _cmd("pair_style", "reaxff", "cfile"),
+         _cmd("fix", "mine", "all", "reaxff/bonds", "10", "mybonds.txt"), _cmd("run", "0")]
+    )
+    assert len([c for c in cmds2 if c["command"] == "fix"]) == 1
 
     # atomic / mlip runs have no bond list -> no sidecar
     for cmds in (

@@ -312,16 +312,23 @@ class LammpsBaseParser(Parser):
         using the same ratios as the client-side generator (bonds-gen-v2). Missing
         sidecar (e.g. atomic/MLIP runs, which have no bond list) -> no attribute.
         """
-        from aiida_lammps.validation.renderer import DEFAULT_BONDS_FILENAME
+        from aiida_lammps.validation.renderer import (
+            DEFAULT_BONDS_FILENAME,
+            DEFAULT_REAXFF_BONDS_FILENAME,
+        )
 
         retrieved = self.node.outputs.retrieved
         try:
             names = retrieved.base.repository.list_object_names()
         except Exception:
             names = []
-        if DEFAULT_BONDS_FILENAME not in names:
+        filename = next(
+            (f for f in (DEFAULT_BONDS_FILENAME, DEFAULT_REAXFF_BONDS_FILENAME) if f in names),
+            None,
+        )
+        if filename is None:
             return
-        with retrieved.base.repository.open(DEFAULT_BONDS_FILENAME, mode="rb") as handle:
+        with retrieved.base.repository.open(filename, mode="rb") as handle:
             text = handle.read().decode("utf-8", errors="replace")
 
         # id -> 0-based index, from the first dumped frame's id column
@@ -333,6 +340,11 @@ class LammpsBaseParser(Parser):
             id_to_idx = {}
 
         order_map = self._structure_bond_orders()
+        if filename == DEFAULT_REAXFF_BONDS_FILENAME or "# Timestep" in text[:4096]:
+            self._parse_reaxff_bonds(text, id_to_idx, frame_bonds_out := {})
+            if frame_bonds_out:
+                node.base.attributes.set("frame_bonds", frame_bonds_out)
+            return
         frame_bonds: dict[str, list] = {}
         timestep = None
         columns: list[str] = []
@@ -388,6 +400,61 @@ class LammpsBaseParser(Parser):
             frame_bonds[str(timestep)].append([i, j, order])
         if frame_bonds:
             node.base.attributes.set("frame_bonds", frame_bonds)
+
+    def _parse_reaxff_bonds(self, text: str, id_to_idx: dict, out: dict) -> None:
+        """Parse a ``fix reaxff/bonds`` sidecar into ``out``:
+        ``{timestep: [[i, j, order], ...]}`` (0-based indices, chemical order).
+
+        File format (``src/REAXFF/fix_reaxff_bonds.cpp``): one ``# Timestep N``
+        block per write, then one line per atom:
+        ``id type nb id_1..id_nb mol bo_1..bo_nb abo nlp q``. Each bond appears
+        twice (once per endpoint); ``bo`` is the real ReaxFF bond order, rounded
+        and clamped to 1..3 for the proto contract (4 = ionic is a builder-side
+        convention, never emitted here). Bonds below the reaxff bg_cut cutoff
+        are already absent from the list.
+        """
+        timestep = None
+        seen: set = set()
+        for line in text.splitlines():
+            if line.startswith("# Timestep"):
+                parts = line.split()
+                if len(parts) >= 3 and parts[2].lstrip("-").isdigit():
+                    timestep = int(parts[2])
+                    out[str(timestep)] = []
+                    seen = set()
+                continue
+            if line.startswith("#") or not line.strip():
+                continue
+            if timestep is None:
+                continue
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            try:
+                a_id = int(parts[0])
+                nb = int(parts[2])
+            except ValueError:
+                continue
+            if len(parts) < 3 + nb + 1 + nb:
+                continue
+            i = id_to_idx.get(a_id)
+            if i is None:
+                continue
+            for k in range(nb):
+                try:
+                    b_id = int(parts[3 + k])
+                    bo = float(parts[3 + nb + 1 + k])
+                except ValueError:
+                    continue
+                j = id_to_idx.get(b_id)
+                if j is None:
+                    continue
+                key = (min(i, j), max(i, j))
+                if key in seen:
+                    continue
+                seen.add(key)
+                order = min(3, max(1, int(round(bo))))
+                out[str(timestep)].append([i, j, order])
 
     def _parse_trajectory(
         self, commands: list[dict[str, Any]], list_of_files: list[str]

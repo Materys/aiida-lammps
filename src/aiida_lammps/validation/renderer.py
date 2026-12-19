@@ -17,6 +17,7 @@ from aiida.common.exceptions import ValidationError
 DEFAULT_STRUCTURE_FILENAME = "structure.dat"
 DEFAULT_TRAJECTORY_FILENAME = "aiida_trajectory.bin"
 DEFAULT_BONDS_FILENAME = "aiida_bonds.txt"
+DEFAULT_REAXFF_BONDS_FILENAME = "aiida_reaxff_bonds.txt"
 DEFAULT_DUMP_EVERY = 100
 
 
@@ -217,24 +218,28 @@ def ensure_bonds_dump(
     commands: list[dict[str, Any]],
     dump_every: int = DEFAULT_DUMP_EVERY,
     bonds_filename: str = DEFAULT_BONDS_FILENAME,
+    reaxff_bonds_filename: str = DEFAULT_REAXFF_BONDS_FILENAME,
 ) -> list[dict[str, Any]]:
     """Insert a per-frame bond-topology sidecar dump when the run keeps a live
     bond list.
 
-    ``compute property/local batom1 batom2 btype`` reads LAMMPS's *current* bond
-    list every step (so it tracks ReaxFF bond-order changes and ``fix
+    For bond-capable atom styles (``molecular``/``full``) the sidecar is
+    ``compute property/local batom1 batom2 btype`` + ``dump local``: the compute
+    reads LAMMPS's *current* bond list every step (so it tracks ``fix
     bond/create``/``bond/break`` edits alike) and ``dump local`` writes one
     ``ITEM: TIMESTEP`` block per ``dump_every`` steps (text-only — ``dump local``
     rejects binary, ``src/dump_local.cpp``). The parser pairs these blocks with
-    the trajectory frames by timestep. Skipped when the user already dumped a
-    bonds file or when the atom style carries no bonds and the pair style is not
-    reaxff (mlip/atomic runs have no bond list at all).
+    the trajectory frames by timestep.
+
+    ReaxFF runs (``pair_style reaxff``, ``atom_style charge``) have NO classic
+    bond list — ``atom->bond_atom`` is null under charge, so ``compute
+    property/local batom1`` cannot read it (``src/atom_vec_charge.cpp`` never
+    sets ``bonds_allow``). ReaxFF keeps its live bond list (with bond orders) in
+    its own storage, dumped by ``fix reaxff/bonds N file`` — that fix is injected
+    instead, writing one ``# Timestep`` block per ``dump_every`` steps. Skipped
+    when the user already dumped such a file, or when neither applies
+    (mlip/atomic runs have no bond list at all).
     """
-    if any(
-        e["command"] == "dump" and len(e["args"]) >= 5 and e["args"][4] == bonds_filename
-        for e in commands
-    ):
-        return commands
     atom_style = next(
         (e["args"][0] for e in commands if e["command"] == "atom_style" and e.get("args")),
         "atomic",
@@ -243,8 +248,43 @@ def ensure_bonds_dump(
         (e["args"][0] for e in commands if e["command"] == "pair_style" and e.get("args")),
         "",
     )
-    has_bond_list = atom_style in ("molecular", "full") or pair_style.split("/")[0] == "reaxff"
+    is_reaxff = pair_style.split("/")[0] == "reaxff"
+    has_bond_list = atom_style in ("molecular", "full") or is_reaxff
     if not has_bond_list:
+        return commands
+
+    def _inject(cmds):
+        for i, entry in enumerate(cmds):
+            if entry["command"] in ACTION_COMMANDS:
+                return [*cmds[:i], *injected, *cmds[i:]]
+        return [*cmds, *injected]
+
+    if is_reaxff:
+        if any(
+            e["command"] == "fix"
+            and len(e["args"]) >= 3
+            and e["args"][2] == "reaxff/bonds"
+            for e in commands
+        ):
+            return commands
+        injected = [
+            {
+                "command": "fix",
+                "args": [
+                    "aiida_reaxff_bonds",
+                    "all",
+                    "reaxff/bonds",
+                    str(dump_every),
+                    reaxff_bonds_filename,
+                ],
+            }
+        ]
+        return _inject(commands)
+
+    if any(
+        e["command"] == "dump" and len(e["args"]) >= 5 and e["args"][4] == bonds_filename
+        for e in commands
+    ):
         return commands
     compute_cmd = {
         "command": "compute",
@@ -261,10 +301,8 @@ def ensure_bonds_dump(
             "c_aiida_bonds[*]",
         ],
     }
-    for i, entry in enumerate(commands):
-        if entry["command"] in ACTION_COMMANDS:
-            return [*commands[:i], compute_cmd, dump_cmd, *commands[i:]]
-    return [*commands, compute_cmd, dump_cmd]
+    injected = [compute_cmd, dump_cmd]
+    return _inject(commands)
 
 
 def move_labelmap_after_read(commands: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -708,6 +746,8 @@ def output_filenames(commands: list[dict[str, Any]]) -> list[str]:
             files.append(args[0])
         elif command == "undump" and len(args) >= 3:
             files.append(args[2])
+        elif command == "fix" and len(args) >= 5 and args[2] == "reaxff/bonds":
+            files.append(args[4])
     # de-duplicate, keep order
     seen: set[str] = set()
     unique = []
