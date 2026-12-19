@@ -397,6 +397,10 @@ class LammpsBaseParser(Parser):
             order = order_map.get(key)
             if order is None:
                 order = self._estimate_bond_order(i, j, node)
+            # clamp to the proto contract (1..3 single/double/triple, 4=ionic):
+            # bond_types follows the platform order convention, but a structure
+            # parsed from a foreign data file may carry FF type ids there
+            order = min(4, max(1, int(round(float(order)))))
             frame_bonds[str(timestep)].append([i, j, order])
         if frame_bonds:
             node.base.attributes.set("frame_bonds", frame_bonds)

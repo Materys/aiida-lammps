@@ -233,3 +233,29 @@ def test_attach_frame_bonds_reaxff_format_with_real_orders():
     # 1-3 bond with bo 2.001 — the first occurrence wins)
     # ts 100: atom 2 lost its bond (nb=0), atom 1<->3 remains (order 1)
     assert fb == {"0": [[0, 1, 1], [0, 2, 2]], "100": [[0, 2, 1]]}
+
+
+def test_attach_frame_bonds_order_clamped_to_contract():
+    import numpy as np
+
+    # structure whose bond_types carries FF type ids (foreign data file) —
+    # must be clamped to the 1..4 proto contract, not rendered as order 21
+    s = _structure_with_kinds()
+    s.set_array("bonds", np.array([[0, 1]], dtype=np.int64))
+    s.set_array("bond_types", np.array([21], dtype=np.float64))
+    txt = b"""ITEM: TIMESTEP
+0
+ITEM: NUMBER OF ENTRIES
+1
+ITEM: BOX BOUNDS pp pp pp
+0 10
+0 10
+0 10
+ITEM: ENTRIES c_aiida_bonds[1] c_aiida_bonds[2] c_aiida_bonds[3]
+1 2 7
+"""
+    parser = _Parser(s, _Retrieved({"aiida_bonds.txt": txt}))
+    node = _FakeTrajNode(ids=[1, 2, 3])
+    parser._attach_frame_bonds(node)
+    fb = node.base.attributes["frame_bonds"]
+    assert fb == {"0": [[0, 1, 4]]}  # 21 clamped to 4 (ionic tier), btype 7 ignored
