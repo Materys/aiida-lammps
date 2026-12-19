@@ -397,11 +397,10 @@ class LammpsBaseParser(Parser):
             order = order_map.get(key)
             if order is None:
                 order = self._estimate_bond_order(i, j, node)
-            # clamp to the proto contract (1..3 single/double/triple, 4=ionic):
-            # bond_types follows the platform order convention, but a structure
-            # parsed from a foreign data file may carry FF type ids there
-            order = min(4, max(1, int(round(float(order)))))
-            frame_bonds[str(timestep)].append([i, j, order])
+            # raw order is recorded as-is; clamping to the proto 1..=4 contract
+            # is platform policy and lives in materysproto's write path
+            # (codec.clamp_bonds_array), not in this fork
+            frame_bonds[str(timestep)].append([i, j, int(round(float(order)))])
         if frame_bonds:
             node.base.attributes.set("frame_bonds", frame_bonds)
 
@@ -457,8 +456,9 @@ class LammpsBaseParser(Parser):
                 if key in seen:
                     continue
                 seen.add(key)
-                order = min(3, max(1, int(round(bo))))
-                out[str(timestep)].append([i, j, order])
+                # raw reaxff bo rounded to int; clamped to the proto 1..=4
+                # contract by materysproto on stream write, not here
+                out[str(timestep)].append([i, j, int(round(bo))])
 
     def _parse_trajectory(
         self, commands: list[dict[str, Any]], list_of_files: list[str]
