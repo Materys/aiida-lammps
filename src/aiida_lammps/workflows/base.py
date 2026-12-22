@@ -10,7 +10,11 @@ exposed ``lammps.structure`` carries no ``typing`` named array, the outline
 runs the ``lammps.typing`` calcfunction *before* the calculation and feeds
 its outputs into the calculation inputs (``structure`` always, ``potential``
 when the calculation has no potential input of its own). An already-typed
-structure skips the step entirely.
+structure skips the step entirely. The typed ``structure``/``potential`` are also
+exposed as the ``typed_structure``/``typed_potential`` outputs so parent
+workchains (thermalizer / relax meta iterations) can pass them to the next
+submitted workchain on a restart — where the restart file already carries the
+types — instead of re-running the typing step every iteration.
 """
 
 from __future__ import annotations
@@ -56,6 +60,25 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
             namespace_options={"validator": None},
         )
         spec.expose_outputs(LammpsBaseCalculation)
+        spec.output(
+            "typed_structure",
+            valid_type=orm.StructureData,
+            required=False,
+            help="The structure typed by the automatic 'lammps.typing' step (present "
+            "only when typing ran). Parent workchains can feed it back as "
+            "'lammps.structure' on restart iterations — the restart reads the "
+            "restart file, so the structure input is only validated — which "
+            "lets the next run skip the typing step instead of re-typing.",
+        )
+        spec.output(
+            "typed_potential",
+            valid_type=orm.Data,
+            required=False,
+            help="The force-field potential produced by the automatic 'lammps.typing' "
+            "step (present only when typing ran and the calculation has no "
+            "'potential' input of its own); pass it back on restarts together "
+            "with 'typed_structure'.",
+        )
         spec.input(
             "typing_force_field",
             valid_type=orm.Str,
@@ -192,9 +215,13 @@ class LammpsBaseWorkChain(BaseRestartWorkChain):
                 + "; ".join(str(u) for u in untyped)
             )
         self.ctx.inputs.structure = typed_structure
+        # expose the typed structure so parent workchains can reuse it on
+        # restart iterations instead of re-running the typing step
+        self.out("typed_structure", typed_structure)
         potential = result.get("potential")
         if potential is not None and self.ctx.inputs.get("potential") is None:
             self.ctx.inputs.potential = potential
+            self.out("typed_potential", potential)
             self.report(
                 "passing the lammps.typing 'potential' output as lammps.potential"
             )

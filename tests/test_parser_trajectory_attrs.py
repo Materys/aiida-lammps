@@ -2,9 +2,11 @@
 
 - ``type_elements``: dump atom ``type`` id -> element char, from the calc input
   structure using the writer's ordering (potential species order when present);
-- ``frame_bonds``: per-frame bond topology parsed from the ``aiida_bonds.txt``
-  sidecar (``dump local`` of ``compute property/local batom1 batom2 btype``),
-  with LAMMPS 1-based atom IDs mapped to 0-based indices via the dump's id column.
+- ``frame_bonds.bin`` sidecar: per-frame bond topology parsed from the
+  ``aiida_bonds.txt`` sidecar (``dump local`` of ``compute property/local
+  batom1 batom2 btype``), stored as a binary attached file in the node's
+  repository (not as an attribute), with LAMMPS 1-based atom IDs mapped to
+  0-based indices via the dump's id column.
 """
 
 from types import SimpleNamespace as NS
@@ -62,17 +64,42 @@ class _Attrs(dict):
 
 
 class _FakeTrajNode:
+    """Stand-in for LammpsBinaryTrajectory carrying a real in-memory repository,
+    so the parser's set_frame_bonds writes the binary sidecar like the real node."""
+
     def __init__(self, ids, fields=None):
-        self.base = NS(attributes=_Attrs())
+        from aiida_lammps.data.binary_trajectory import FRAME_BONDS_FILENAME
+
+        self._bonds_filename = FRAME_BONDS_FILENAME
+        self.base = NS(attributes=_Attrs(), repository=_Repo({}))
         self._ids = ids
         self._fields = fields or {}
 
     def get_step(self, i):
         return {"fields": {"id": self._ids, **self._fields}}
 
-    # attribute setter used by the parser
-    def _set_attr(self, k, v):
-        self.base.attributes[k] = v
+    # sidecar API used by the parser (mirrors LammpsBinaryTrajectory)
+    def set_frame_bonds(self, frame_bonds):
+        from aiida_lammps.data.binary_trajectory import serialize_frame_bonds
+
+        self.base.repository._files[self._bonds_filename] = serialize_frame_bonds(frame_bonds)
+        self.base.attributes.set("frame_bonds_file", self._bonds_filename)
+
+    @property
+    def has_frame_bonds(self):
+        return (
+            self._bonds_filename in self.base.repository.list_object_names()
+            or "frame_bonds" in self.base.attributes
+        )
+
+    def get_frame_bonds(self):
+        from aiida_lammps.data.binary_trajectory import parse_frame_bonds
+
+        data = self.base.repository._files.get(self._bonds_filename)
+        if data is not None:
+            return parse_frame_bonds(data)
+        legacy = self.base.attributes.get("frame_bonds", None)
+        return dict(legacy) if isinstance(legacy, dict) else {}
 
 
 class _Inputs(dict):
@@ -126,7 +153,7 @@ def test_attach_frame_bonds_parses_per_timestep_and_maps_ids():
     # dump id column is 1-based LAMMPS ids [1, 2, 3] -> indices 0, 1, 2
     node = _FakeTrajNode(ids=[1, 2, 3])
     parser._attach_frame_bonds(node)
-    fb = node.base.attributes["frame_bonds"]
+    fb = node.get_frame_bonds()
     # the sidecar's 3rd column is the LAMMPS bond TYPE id, not the order: the
     # order comes from the input structure (0-1 -> 1, 1-2 -> 2); the 0-2 pair is
     # absent there (reactive-created) -> geometric fallback -> 1 (no positions
@@ -151,7 +178,7 @@ def test_attach_frame_bonds_order_geometric_estimate_for_new_pairs():
     )
     node.base.attributes["type_elements"] = {"1": "C"}
     parser._attach_frame_bonds(node)
-    fb = node.base.attributes["frame_bonds"]
+    fb = node.get_frame_bonds()
     # 0-1 at ratio 0.79 -> 2; 1-2 far apart -> 1; 0-2 far apart -> 1
     assert fb == {"600": [[0, 1, 2], [1, 2, 1]], "700": [[0, 2, 1]]}
 
@@ -184,7 +211,7 @@ ITEM: ENTRIES c_aiida_bonds[1] c_aiida_bonds[2] c_aiida_bonds[3]
     parser = _Parser(_structure_with_kinds(), _Retrieved({"aiida_bonds.txt": txt}))
     node = _FakeTrajNode(ids=[1, 2, 3])
     parser._attach_frame_bonds(node)
-    fb = node.base.attributes["frame_bonds"]
+    fb = node.get_frame_bonds()
     # no structure bonds and no positions in the fake step -> order defaults to 1
     # (btype is NOT the order)
     assert fb == {"0": [[0, 1, 1], [1, 2, 1]], "100": [[0, 2, 1]]}
@@ -194,7 +221,8 @@ def test_attach_frame_bonds_absent_without_sidecar():
     parser = _Parser(_structure_with_kinds(), _Retrieved({}))
     node = _FakeTrajNode(ids=[1, 2, 3])
     parser._attach_frame_bonds(node)
-    assert "frame_bonds" not in node.base.attributes
+    assert not node.has_frame_bonds
+    assert node.get_frame_bonds() == {}
 
 
 REAXFF_BONDS_TXT = b"""# Timestep 0
@@ -227,7 +255,7 @@ def test_attach_frame_bonds_reaxff_format_with_real_orders():
     parser = _Parser(_structure_with_kinds(), _Retrieved({DEFAULT_REAXFF_BONDS_FILENAME: REAXFF_BONDS_TXT}))
     node = _FakeTrajNode(ids=[1, 2, 3])
     parser._attach_frame_bonds(node)
-    fb = node.base.attributes["frame_bonds"]
+    fb = node.get_frame_bonds()
     # bo 1.012 -> order 1, bo 1.995 -> order 2; each bond appears once per
     # endpoint in the file and must be de-duplicated (atom 3's line repeats the
     # 1-3 bond with bo 2.001 — the first occurrence wins)
@@ -259,5 +287,5 @@ ITEM: ENTRIES c_aiida_bonds[1] c_aiida_bonds[2] c_aiida_bonds[3]
     parser = _Parser(s, _Retrieved({"aiida_bonds.txt": txt}))
     node = _FakeTrajNode(ids=[1, 2, 3])
     parser._attach_frame_bonds(node)
-    fb = node.base.attributes["frame_bonds"]
+    fb = node.get_frame_bonds()
     assert fb == {"0": [[0, 1, 21]]}  # raw passthrough; btype 7 ignored; platform clamps on write

@@ -26,6 +26,7 @@ from __future__ import annotations
 from aiida import orm
 from aiida.common import AttributeDict
 from aiida.engine import ToContext, WorkChain, append_, while_
+import numpy as np
 
 from aiida_lammps.calculations.base import RESTART_FILENAME
 from aiida_lammps.parsers.utils import (
@@ -36,6 +37,36 @@ from aiida_lammps.validation.validator import default_schema_version, load_schem
 from aiida_lammps.workflows.base import LammpsBaseWorkChain
 
 FINAL_DATA_FILENAME = "aiida_final.dat"
+
+
+def _typing_still_valid(structure, typed) -> bool:
+    """Whether the ``typing`` array of ``typed`` is still valid for ``structure``.
+
+    Typing depends on the per-atom elements and the connectivity, so carrying it
+    over is only allowed when all of these are unchanged: same site count, same
+    per-site symbols in order, same ``bonds`` array (presence and content).
+    Anything else — atoms added/removed, or bonds broken/formed by a reactive run —
+    must re-type, which stays the default.
+    """
+    if structure is None or typed is None or not hasattr(structure, "get_arraynames"):
+        return False
+    if "typing" not in typed.get_arraynames():
+        return False
+    if len(structure.sites) != len(typed.sites):
+        return False
+    names = set(structure.get_arraynames())
+    typed_names = set(typed.get_arraynames())
+    if ("bonds" in names) != ("bonds" in typed_names):
+        return False
+    if "bonds" in names and not np.array_equal(
+        np.asarray(structure.get_array("bonds")), np.asarray(typed.get_array("bonds"))
+    ):
+        return False
+
+    def symbols(s):
+        return [tuple(s.get_kind(site.kind_name).symbols) for site in s.sites]
+
+    return symbols(structure) == symbols(typed)
 
 
 def _render_box_relax(
@@ -289,11 +320,40 @@ class LammpsRelaxWorkChain(WorkChain):
             < self.inputs.relax.max_meta_convergence_iterations.value
         )
 
+    def _carry_typed_structure(self, structure):
+        """Return ``structure`` carrying a ``typing`` array when a previous meta
+        iteration produced one that is still valid for it.
+
+        Attaching the previous typing lets the next ``LammpsBaseWorkChain`` skip
+        the ``lammps.typing`` step instead of re-typing on every meta iteration.
+        The carry-over only happens when the structure provably did not change
+        shape or topology (see :func:`_typing_still_valid`); otherwise the
+        structure is returned unchanged and the next run re-types — the default,
+        always-correct behavior.
+        """
+        if not hasattr(structure, "get_arraynames"):
+            return structure
+        if "typing" in structure.get_arraynames():
+            return structure
+        typed = self.ctx.get("typed_structure")
+        if not _typing_still_valid(structure, typed):
+            return structure
+        carried = structure.clone()
+        carried.set_array("typing", np.array(typed.get_array("typing")))
+        return carried
+
     def run_relax(self):
         """Submit one ``LammpsBaseWorkChain`` for the current structure."""
         self.ctx.iteration += 1
         inputs = AttributeDict(self.exposed_inputs(LammpsBaseWorkChain))
-        inputs.lammps.structure = self.ctx.current_structure
+        inputs.lammps.structure = self._carry_typed_structure(
+            self.ctx.current_structure
+        )
+        typed_potential = self.ctx.get("typed_potential")
+        if inputs.lammps.get("potential") is None and typed_potential is not None:
+            # reuse the force-field file the first meta iteration's typing step
+            # produced, so later iterations skip typing and still validate
+            inputs.lammps.potential = typed_potential
         parameters = dict(self.ctx.parameters)
         parameters["commands"] = self.ctx.commands
         inputs.lammps.parameters = orm.Dict(parameters)
@@ -316,6 +376,12 @@ class LammpsRelaxWorkChain(WorkChain):
             self.report(
                 f"The underlying workchain<{workchain.pk}> failed with exit status {workchain.exit_status}"
             )
+        # remember the typing outputs of this meta iteration so the next one can
+        # skip the lammps.typing step (see run_relax)
+        if "typed_structure" in workchain.outputs:
+            self.ctx.typed_structure = workchain.outputs.typed_structure
+        if "typed_potential" in workchain.outputs:
+            self.ctx.typed_potential = workchain.outputs.typed_potential
         write_data_name = last_write_data_name(self.ctx.commands)
         structure = (
             structure_output_for(write_data_name, workchain.outputs)

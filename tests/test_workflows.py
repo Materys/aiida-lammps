@@ -692,6 +692,91 @@ def test_base_workchain_keeps_user_potential_when_typing(
     assert "typing" in calc_inputs.structure.get_arraynames()
 
 
+def test_base_workchain_exposes_typed_outputs_for_restart_reuse(
+    aiida_profile, lammps_code, stub_force_field, stub_calc
+):
+    """When the automatic typing step runs, the typed structure and the FF
+    potential are exposed as outputs, so a parent workchain can pass them to
+    the next submitted workchain on a restart (where the restart file already
+    carries the types) instead of re-running lammps.typing every iteration."""
+    structure = _water_structure(typed=False)
+    inputs = _wc_inputs(
+        lammps_code, structure, FF_COMMANDS, system={"preset": "forcefield"}
+    )
+    inputs["typing_force_field"] = orm.Str("stub-ff")
+
+    _outputs, node = run_get_node(LammpsBaseWorkChain, **inputs)
+
+    assert node.is_finished_ok, getattr(node, "exit_message", None)
+    calcfunctions = _calcfunctions_of(node)
+    assert len(calcfunctions) == 1
+    assert "typed_structure" in node.outputs
+    assert node.outputs.typed_structure.pk == calcfunctions[0].outputs.structure.pk
+    assert "typed_potential" in node.outputs
+    assert node.outputs.typed_potential.pk == calcfunctions[0].outputs.potential.pk
+
+    # already-typed structure -> typing skipped -> no typed outputs
+    inputs2 = _wc_inputs(
+        lammps_code,
+        _water_structure(typed=True),
+        FF_COMMANDS,
+        system={"preset": "forcefield"},
+    )
+    inputs2["typing_force_field"] = orm.Str("stub-ff")
+    _outputs2, node2 = run_get_node(LammpsBaseWorkChain, **inputs2)
+    assert node2.is_finished_ok, getattr(node2, "exit_message", None)
+    assert "typed_structure" not in node2.outputs
+    assert "typed_potential" not in node2.outputs
+
+
+def test_typing_still_valid_guard(aiida_profile):
+    """The relax meta-iteration typing carry-over only applies when the structure
+    provably did not change: same atom count, same per-site elements, same bonds.
+    If the shape or topology changed (e.g. a reactive run broke/formed bonds),
+    the guard fails and the next iteration re-types — the default."""
+    import numpy as np
+
+    from aiida_lammps.workflows.relax import _typing_still_valid
+
+    typed = _water_structure(typed=True)
+
+    # identical shape/topology (new coordinates, like a write_data round-trip)
+    moved = _water_structure(typed=False)
+    moved.sites[1].position = [2.5, 1.0, 1.0]  # minimizer moved an H
+    assert _typing_still_valid(moved, typed)
+
+    # atom count changed -> re-type
+    fewer = orm.StructureData(cell=CELL10)
+    for position, symbol in (([1.0, 1.0, 1.0], "O"), ([1.96, 1.0, 1.0], "H")):
+        fewer.append_atom(position=position, symbols=symbol)
+    fewer.set_array("bonds", np.array([[0, 1]], dtype=np.int64))
+    assert not _typing_still_valid(fewer, typed)
+
+    # topology changed (bond broken, same atom count) -> re-type
+    rebonded = _water_structure(typed=False)
+    rebonded.set_array("bonds", np.array([[1, 2]], dtype=np.int64))
+    assert not _typing_still_valid(rebonded, typed)
+
+    # element changed -> re-type (rebuild with one atom as N)
+    swapped2 = orm.StructureData(cell=CELL10)
+    for position, symbol in (
+        ([1.0, 1.0, 1.0], "O"),
+        ([1.96, 1.0, 1.0], "N"),
+        ([0.76, 1.93, 1.0], "H"),
+    ):
+        swapped2.append_atom(position=position, symbols=symbol)
+    swapped2.set_array("bonds", np.array([[0, 1], [0, 2]], dtype=np.int64))
+    assert not _typing_still_valid(swapped2, typed)
+
+    # bonds lost on the new structure -> re-type
+    nobonds = _water_structure(typed=False)
+    nobonds.delete_array("bonds")
+    assert not _typing_still_valid(nobonds, typed)
+
+    # no typing on the reference -> invalid
+    assert not _typing_still_valid(_water_structure(), _water_structure())
+
+
 def test_base_workchain_skips_typing_for_already_typed_structure(
     aiida_profile, lammps_code, stub_force_field, stub_calc
 ):

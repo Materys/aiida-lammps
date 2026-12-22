@@ -19,22 +19,38 @@ Binary format per ``tools/binary2txt.cpp`` and ``src/dump_*.cpp`` (LAMMPS
 then timestep/natoms/triclinic/boundary/box/size_one, optional units + time +
 columns (revision > 1), then ``nchunk`` chunks of ``int n`` + ``n`` doubles.
 All offsets are bounds-checked against the file size (untrusted output).
+
+Per-frame bond topology is NOT stored in the node attributes (it grows with
+frames x bonds and would bloat the DB): it is attached as a binary sidecar
+file in the same node repository, ``frame_bonds.bin`` (StructureData-style
+attached file, see :meth:`LammpsBinaryTrajectory.set_frame_bonds`). Sidecar
+format, fixed little-endian:
+
+- ``<q`` n_frames                      -- first bytes: the frames count
+- per frame:
+    - ``<q`` timestep                   -- LAMMPS timestep (== proto Frame.index)
+    - ``<q`` n_bonds                    -- the frame's bond count
+    - n_bonds x ``<i i i``              -- (atom_i, atom_j, order), 0-based
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
+import io
 import os
 import struct
 from typing import Any, BinaryIO
 
 from aiida import orm
-from aiida.common.exceptions import ValidationError
+from aiida.common.exceptions import ModificationNotAllowed, ValidationError
 import numpy as np
 
 MAGIC_STRINGS = ("DUMPATOM", "DUMPCUSTOM", "DUMPGRID")
 ENDIAN_LITTLE = 0x0001
 ENDIAN_BIG = 0x0002
+
+#: Name of the per-frame bonds sidecar file in the node repository.
+FRAME_BONDS_FILENAME = "frame_bonds.bin"
 
 _BOUNDARY_CODE_TO_PBC = {0: "p", 1: "f", 2: "s", 3: "m"}
 
@@ -246,8 +262,65 @@ def _cell_pbc(header: dict[str, Any]) -> tuple[np.ndarray, list[str]]:
     return cell, pbc
 
 
+def serialize_frame_bonds(
+    frame_bonds: Mapping[str | int, Sequence[Sequence[int]]],
+) -> bytes:
+    """Serialize ``{timestep: [[i, j, order], ...]}`` into the sidecar format.
+
+    Frames are written sorted by timestep. Each bond record is three int32
+    (0-based atom indices + chemical bond order); the whole file is
+    little-endian regardless of the dump's endianness.
+    """
+    frames = sorted((int(ts), bonds) for ts, bonds in frame_bonds.items())
+    out = bytearray(struct.pack("<q", len(frames)))
+    for ts, bonds in frames:
+        arr = np.asarray(bonds, dtype=np.int64)
+        if arr.size == 0:
+            arr = arr.reshape(0, 3)
+        if arr.ndim != 2 or arr.shape[1] != 3:
+            raise ValidationError(
+                f"frame bonds for timestep {ts} must have shape (M, 3), got {arr.shape}"
+            )
+        out += struct.pack("<q", ts)
+        out += struct.pack("<q", len(arr))
+        if len(arr):
+            out += arr.astype("<i4").tobytes()
+    return bytes(out)
+
+
+def parse_frame_bonds(buf: bytes) -> dict[str, list[list[int]]]:
+    """Parse a ``frame_bonds.bin`` buffer into ``{timestep: [[i, j, order], ...]}``.
+
+    All reads are bounds-checked against the buffer size (untrusted content).
+    """
+    r = _Reader(buf, 0, little=True)
+    n_frames = r.i64()
+    if n_frames < 0 or n_frames > 100_000_000:
+        raise ValidationError(f"Invalid frame-bonds frame count {n_frames}")
+    out: dict[str, list[list[int]]] = {}
+    for _ in range(n_frames):
+        ts = r.i64()
+        n_bonds = r.i64()
+        if n_bonds < 0 or n_bonds > 1_000_000_000:
+            raise ValidationError(
+                f"Invalid bond count {n_bonds} for timestep {ts} in frame-bonds sidecar"
+            )
+        raw = r.raw(12 * n_bonds)
+        arr = np.frombuffer(raw, dtype="<i4").reshape(n_bonds, 3)
+        out[str(ts)] = arr.tolist()
+    if r.pos != len(buf):
+        raise ValidationError(
+            f"Trailing bytes in frame-bonds sidecar: {len(buf) - r.pos} after {n_frames} frames"
+        )
+    return out
+
+
 class LammpsBinaryTrajectory(orm.SinglefileData):
-    """Raw LAMMPS binary dump with a step index for chunked random access."""
+    """Raw LAMMPS binary dump with a step index for chunked random access.
+
+    May additionally carry a per-frame bonds sidecar (``frame_bonds.bin``)
+    in the same repository — see :meth:`set_frame_bonds`.
+    """
 
     def __init__(
         self,
@@ -306,7 +379,22 @@ class LammpsBinaryTrajectory(orm.SinglefileData):
         self._indexed = True
 
     def _validate(self):
-        super()._validate()
+        # SinglefileData._validate demands exactly one repository file; this
+        # node may additionally carry the frame-bonds sidecar (a
+        # StructureData-style attached file), so the repository is validated
+        # manually here instead.
+        orm.Data._validate(self)
+        objects = self.base.repository.list_object_names()
+        primary = [name for name in objects if name != FRAME_BONDS_FILENAME]
+        if len(primary) != 1 or len(objects) > 2:
+            raise ValidationError(
+                f"expected the dump file plus at most the {FRAME_BONDS_FILENAME!r} "
+                f"sidecar, found {len(objects)} repository files: {objects}"
+            )
+        fileobj = self.base.repository.get_object(primary[0])
+        if fileobj.is_dir():
+            raise ValidationError("expected a file, found a directory")
+        self.filename = primary[0]
         if self.base.attributes.get("number_steps", None) is None:
             raise ValidationError("binary trajectory has not been indexed")
 
@@ -401,3 +489,63 @@ class LammpsBinaryTrajectory(orm.SinglefileData):
         for i in range(self.number_steps):
             step = self.get_step(i)
             yield step["timestep"], step["fields"]
+
+    # ------------------------------------------------------------ frame bonds
+
+    def set_frame_bonds(
+        self, frame_bonds: Mapping[str | int, Sequence[Sequence[int]]]
+    ) -> None:
+        """Attach per-frame bonds as the binary sidecar ``frame_bonds.bin`` in
+        the same node repository (StructureData-style attached file), instead
+        of a node attribute.
+
+        ``frame_bonds`` is ``{timestep: [[i, j, order], ...]}`` with 0-based
+        atom indices. Can only be called before the node is stored.
+        """
+        if self.is_stored:
+            raise ModificationNotAllowed(
+                "The frame bonds of a LammpsBinaryTrajectory cannot be modified after storing"
+            )
+        buf = serialize_frame_bonds(frame_bonds)
+        with io.BytesIO(buf) as handle:
+            self.base.repository.put_object_from_filelike(handle, FRAME_BONDS_FILENAME)
+        self.base.attributes.set("frame_bonds_file", FRAME_BONDS_FILENAME)
+        self.base.attributes.set("frame_bonds_frames", len(frame_bonds))
+        self._frame_bonds = None
+
+    @property
+    def has_frame_bonds(self) -> bool:
+        """Whether per-frame bonds are attached (sidecar file or legacy attribute)."""
+        if FRAME_BONDS_FILENAME in self.base.repository.list_object_names():
+            return True
+        return self.base.attributes.get("frame_bonds", None) is not None
+
+    def get_frame_bonds(self) -> dict[str, list[list[int]]]:
+        """Return ``{timestep: [[i, j, order], ...]}``.
+
+        Read from the binary sidecar when present; falls back to the legacy
+        ``frame_bonds`` node attribute (nodes stored before the sidecar existed).
+        """
+        cached = getattr(self, "_frame_bonds", None)
+        if cached is not None:
+            return cached
+        if FRAME_BONDS_FILENAME in self.base.repository.list_object_names():
+            with self.base.repository.open(FRAME_BONDS_FILENAME, mode="rb") as handle:
+                result = parse_frame_bonds(handle.read())
+        else:
+            legacy = self.base.attributes.get("frame_bonds", None)
+            result = dict(legacy) if isinstance(legacy, dict) else {}
+        self._frame_bonds = result
+        return result
+
+    def get_frame_bonds_array(self, timestep: int) -> np.ndarray | None:
+        """The ``(M, 3)`` int32 bond array of one frame, or None when absent."""
+        bonds = self.get_frame_bonds().get(str(int(timestep)))
+        if not bonds:
+            return None
+        return np.asarray(bonds, dtype=np.int32).reshape(-1, 3)
+
+    def iter_frame_bonds(self) -> Iterator[tuple[int, np.ndarray]]:
+        """Yield ``(timestep, (M, 3) int32 array)`` per frame with bonds."""
+        for ts, bonds in self.get_frame_bonds().items():
+            yield int(ts), np.asarray(bonds, dtype=np.int32).reshape(-1, 3)

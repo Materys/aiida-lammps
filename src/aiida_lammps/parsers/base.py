@@ -298,8 +298,11 @@ class LammpsBaseParser(Parser):
     def _attach_frame_bonds(self, node: LammpsBinaryTrajectory) -> None:
         """Attach the per-frame bond topology from the ``aiida_bonds.txt`` sidecar
         (``dump local`` of ``compute property/local batom1 batom2 btype``, written
-        every dump step) as the ``frame_bonds`` attribute: ``{timestep: [[i, j,
-        order], ...]}`` with 0-based atom indices.
+        every dump step) as the binary ``frame_bonds.bin`` sidecar file in the
+        node's own repository (NOT as a node attribute — it grows with
+        frames x bonds and would bloat the database):
+        ``{timestep: [[i, j, order], ...]}`` with 0-based atom indices,
+        serialized by ``LammpsBinaryTrajectory.set_frame_bonds``.
 
         Atom IDs in the sidecar are LAMMPS 1-based IDs; they are mapped to 0-based
         indices through the trajectory's own ``id`` column. The sidecar's third
@@ -310,7 +313,7 @@ class LammpsBaseParser(Parser):
         ``bond_types`` named arrays; pairs not present there (bonds created during
         a reactive run) get a geometric estimate from the first frame's distance
         using the same ratios as the client-side generator (bonds-gen-v2). Missing
-        sidecar (e.g. atomic/MLIP runs, which have no bond list) -> no attribute.
+        sidecar (e.g. atomic/MLIP runs, which have no bond list) -> no sidecar file.
         """
         from aiida_lammps.validation.renderer import (
             DEFAULT_BONDS_FILENAME,
@@ -343,7 +346,7 @@ class LammpsBaseParser(Parser):
         if filename == DEFAULT_REAXFF_BONDS_FILENAME or "# Timestep" in text[:4096]:
             self._parse_reaxff_bonds(text, id_to_idx, frame_bonds_out := {})
             if frame_bonds_out:
-                node.base.attributes.set("frame_bonds", frame_bonds_out)
+                node.set_frame_bonds(frame_bonds_out)
             return
         frame_bonds: dict[str, list] = {}
         timestep = None
@@ -402,7 +405,7 @@ class LammpsBaseParser(Parser):
             # (codec.clamp_bonds_array), not in this fork
             frame_bonds[str(timestep)].append([i, j, int(round(float(order)))])
         if frame_bonds:
-            node.base.attributes.set("frame_bonds", frame_bonds)
+            node.set_frame_bonds(frame_bonds)
 
     def _parse_reaxff_bonds(self, text: str, id_to_idx: dict, out: dict) -> None:
         """Parse a ``fix reaxff/bonds`` sidecar into ``out``:

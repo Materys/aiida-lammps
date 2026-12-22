@@ -119,3 +119,102 @@ def test_parse_header_bounds():
     header, nxt = _parse_header(buf, 0)
     assert header["columns"] == "id type x y z vx vy vz"
     assert nxt < len(buf)
+
+
+# ---------------------------------------------------------------- frame bonds
+
+
+def test_frame_bonds_serialize_parse_roundtrip():
+    from aiida_lammps.data.binary_trajectory import (
+        parse_frame_bonds,
+        serialize_frame_bonds,
+    )
+
+    fb = {"600": [[0, 1, 1], [1, 2, 2]], "700": [[0, 2, 3]], "0": []}
+    buf = serialize_frame_bonds(fb)
+    # first 8 bytes are the frames count
+    import struct
+
+    assert struct.unpack_from("<q", buf, 0)[0] == 3
+    out = parse_frame_bonds(buf)
+    assert out == {"0": [], "600": [[0, 1, 1], [1, 2, 2]], "700": [[0, 2, 3]]}
+
+
+def test_frame_bonds_serialize_sorts_by_timestep_and_accepts_int_keys():
+    from aiida_lammps.data.binary_trajectory import (
+        parse_frame_bonds,
+        serialize_frame_bonds,
+    )
+
+    buf = serialize_frame_bonds({700: [[0, 2, 1]], 600: [[0, 1, 2]]})
+    out = parse_frame_bonds(buf)
+    assert list(out) == ["600", "700"]
+
+
+def test_frame_bonds_serialize_rejects_bad_shape():
+    from aiida.common.exceptions import ValidationError
+
+    from aiida_lammps.data.binary_trajectory import serialize_frame_bonds
+
+    with pytest.raises(ValidationError):
+        serialize_frame_bonds({"0": [[0, 1]]})  # not (M, 3)
+
+
+def test_frame_bonds_parse_bounds_checked():
+    from aiida.common.exceptions import ValidationError
+
+    from aiida_lammps.data.binary_trajectory import (
+        parse_frame_bonds,
+        serialize_frame_bonds,
+    )
+
+    buf = serialize_frame_bonds({"0": [[0, 1, 1]]})
+    with pytest.raises(ValidationError):
+        parse_frame_bonds(buf[:-4])  # truncated record
+    with pytest.raises(ValidationError):
+        parse_frame_bonds(buf + b"\x00" * 8)  # trailing bytes
+    with pytest.raises(ValidationError):
+        parse_frame_bonds(b"")  # no header at all
+
+
+def test_set_get_frame_bonds_on_node(aiida_profile):
+    from aiida import orm
+
+    from aiida_lammps.data.binary_trajectory import (
+        FRAME_BONDS_FILENAME,
+        LammpsBinaryTrajectory,
+    )
+
+    traj = LammpsBinaryTrajectory(FIXTURE_BIN, field_names=FIELDS)
+    assert not traj.has_frame_bonds
+    assert traj.get_frame_bonds() == {}
+    fb = {str(ts): [[0, 1, 1], [1, 2, 2]] for ts in [0, 5, 10, 15, 20]}
+    traj.set_frame_bonds(fb)
+    assert traj.has_frame_bonds
+    assert FRAME_BONDS_FILENAME in traj.base.repository.list_object_names()
+    # not stored as an attribute anymore
+    assert "frame_bonds" not in dict(traj.base.attributes.all)
+    assert traj.get_frame_bonds() == fb
+    arr = traj.get_frame_bonds_array(5)
+    assert arr.shape == (2, 3) and arr.dtype == np.int32
+    assert traj.get_frame_bonds_array(999) is None
+    assert [ts for ts, _ in traj.iter_frame_bonds()] == [0, 5, 10, 15, 20]
+    # stores fine with the sidecar attached (validate allows 2 files)
+    traj.store()
+    loaded = orm.load_node(traj.pk)
+    assert loaded.get_frame_bonds() == fb
+    # and is read-only after storing
+    from aiida.common.exceptions import ModificationNotAllowed
+
+    with pytest.raises(ModificationNotAllowed):
+        loaded.set_frame_bonds({"0": [[0, 1, 1]]})
+
+
+def test_frame_bonds_legacy_attribute_fallback(aiida_profile):
+    from aiida_lammps.data.binary_trajectory import LammpsBinaryTrajectory
+
+    traj = LammpsBinaryTrajectory(FIXTURE_BIN, field_names=FIELDS)
+    # nodes stored before the sidecar existed carry the attribute
+    traj.base.attributes.set("frame_bonds", {"0": [[0, 1, 1]]})
+    assert traj.has_frame_bonds
+    assert traj.get_frame_bonds() == {"0": [[0, 1, 1]]}
