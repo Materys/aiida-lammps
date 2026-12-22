@@ -773,3 +773,20 @@ def primary_dump(commands: list[dict[str, Any]]) -> dict[str, Any] | None:
         d for d in dumps if len(d["args"]) >= 5 and d["args"][4].endswith(".bin")
     ]
     return (bin_dumps or dumps)[-1]
+
+
+def dump_every_from_commands(commands: list[dict[str, Any]]) -> int | None:
+    """The dump rate (every-arg) of the primary dump command, if any.
+
+    ``dump ID group style N file ...`` — N is ``args[3]``. Returns ``None`` when
+    there is no dump command or the arg is not a positive integer, so callers
+    can fall back to their default rate.
+    """
+    dump = primary_dump(commands)
+    if dump is None or len(dump["args"]) < 4:
+        return None
+    try:
+        every = int(dump["args"][3])
+    except (TypeError, ValueError):
+        return None
+    return every if every > 0 else None

@@ -48,6 +48,12 @@ import numpy as np
 
 BONDS_ARRAY = "bonds"
 BOND_TYPES_ARRAY = "bond_types"
+#: Chemical bond orders (1, 2, 3, 1.5, ...), kept SEPARATE from ``bond_types``:
+#: the typing step writes LAMMPS bond-type ids into ``bond_types`` (the data-file
+#: Bonds-section type column), while readers that need the chemical order (bond
+#: perception, the trajectory sidecar, the proto stream) must read this array.
+#: Legacy structures carry the order in ``bond_types`` — readers fall back to it.
+BOND_ORDERS_ARRAY = "bond_orders"
 ANGLES_ARRAY = "angles"
 ANGLE_TYPES_ARRAY = "angle_types"
 DIHEDRALS_ARRAY = "dihedrals"
@@ -158,16 +164,19 @@ def normalize_bonds(bonds, n_atoms: int) -> np.ndarray:
 
 
 def _bond_orders(structure, n_bonds: int) -> np.ndarray:
-    if BOND_TYPES_ARRAY not in structure.get_arraynames():
-        return np.full(n_bonds, DEFAULT_BOND_ORDER, dtype=np.float64)
-    types = np.asarray(structure.get_array(BOND_TYPES_ARRAY))
-    if types.ndim == 2 and types.shape[1] == 1:
-        types = types[:, 0]
-    if types.shape != (n_bonds,):
-        raise ValueError(
-            f"bond_types array must have shape ({n_bonds},) to match the {n_bonds} bonds, got {types.shape}"
-        )
-    return types.astype(np.float64)
+    # prefer the dedicated ``bond_orders`` array (chemical order); fall back to
+    # the legacy ``bond_types`` (builder-written order / pre-typing structures)
+    for array_name in (BOND_ORDERS_ARRAY, BOND_TYPES_ARRAY):
+        if array_name in structure.get_arraynames():
+            types = np.asarray(structure.get_array(array_name))
+            if types.ndim == 2 and types.shape[1] == 1:
+                types = types[:, 0]
+            if types.shape != (n_bonds,):
+                raise ValueError(
+                    f"{array_name} array must have shape ({n_bonds},) to match the {n_bonds} bonds, got {types.shape}"
+                )
+            return types.astype(np.float64)
+    return np.full(n_bonds, DEFAULT_BOND_ORDER, dtype=np.float64)
 
 
 def _positions(structure) -> np.ndarray:

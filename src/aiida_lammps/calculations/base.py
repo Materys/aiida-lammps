@@ -37,8 +37,10 @@ from aiida_lammps.validation.presets import (
     validate_preset_inputs,
 )
 from aiida_lammps.validation.renderer import (
+    DEFAULT_DUMP_EVERY,
     DEFAULT_STRUCTURE_FILENAME,
     avoid_double_integration,
+    dump_every_from_commands,
     ensure_bonds_dump,
     ensure_default_dump,
     ensure_molecule_groups,
@@ -609,7 +611,12 @@ class LammpsBaseCalculation(CalcJob):
         commands = ensure_read_data(commands, STRUCTURE_FILENAME)
         # labelmap needs the simulation box, so it must come after the read
         commands = move_labelmap_after_read(commands)
-        dump_every = settings.get("dump_every", 100)
+        dump_every = settings.get("dump_every")
+        if dump_every is None:
+            # keep the bonds sidecar in step with the trajectory dump the
+            # command list already carries (e.g. an interface-emitted
+            # `dump ... <rate>`), instead of silently using the default rate
+            dump_every = dump_every_from_commands(commands) or DEFAULT_DUMP_EVERY
         commands = ensure_default_dump(commands, dump_every=dump_every)
         # per-frame bond topology sidecar (parsed into the trajectory node)
         commands = ensure_bonds_dump(commands, dump_every=dump_every)

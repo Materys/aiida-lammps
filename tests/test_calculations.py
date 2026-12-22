@@ -250,6 +250,37 @@ def test_end_to_end_run_with_real_lammps(
     assert set(step["fields"]) == {"id", "type", "x", "y", "z"}
 
 
+def test_bonds_dump_follows_user_dump_rate(aiida_profile, lammps_code, structure_al, potential_lj):
+    """When the command list already carries a trajectory dump every N steps and
+    settings has no 'dump_every', the bonds sidecar dump uses the same N (instead
+    of silently falling back to the default 100)."""
+    commands = [
+        {"command": "units", "args": ["metal"]},
+        {"command": "atom_style", "args": ["full"]},
+        {"command": "boundary", "args": ["p", "p", "p"]},
+        {"command": "pair_style", "args": ["lj/cut", "2.5"]},
+        {"command": "pair_coeff", "args": ["*", "*", "0.1", "1.0"]},
+        {"command": "dump", "args": ["aiida_traj", "all", "custom", "250", "my_traj.bin", "id", "type", "x", "y", "z"]},
+        {"command": "run", "args": ["20"]},
+    ]
+    process = _make_process(lammps_code, structure_al, potential_lj, commands)
+    folder, calcinfo = _prepare(process)
+    input_in = _read(folder, "input.in")
+    # the user's dump is kept as-is (no default dump added) ...
+    assert "dump aiida_traj all custom 250 my_traj.bin" in input_in
+    assert input_in.count("dump aiida_traj") == 1
+    # ... and the bonds sidecar uses the same rate
+    assert "dump aiida_bonds all local 250 aiida_bonds.txt" in input_in
+    assert "aiida_bonds.txt" in calcinfo.retrieve_list
+
+    # an explicit settings['dump_every'] still wins over the dump command
+    process = _make_process(
+        lammps_code, structure_al, potential_lj, commands, settings={"dump_every": 5}
+    )
+    folder, _ = _prepare(process)
+    assert "dump aiida_bonds all local 5 aiida_bonds.txt" in _read(folder, "input.in")
+
+
 def _make_process_no_potential(lammps_code, structure_al, base_commands, **extra):
     runner = get_manager().get_runner()
     inputs = {

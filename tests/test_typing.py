@@ -1719,3 +1719,21 @@ def test_all_untyped_improper_kind_dropped_from_typed_structure(aiida_profile, m
     assert imp is None or len(imp) == 0
     assert typed.get_array("bonds").shape == (3, 2)
     assert typed.get_array("angles").shape == (3, 3)
+
+
+def test_typing_writes_bond_orders_separate_from_bond_types(aiida_profile, stub_backend):
+    """The typed structure carries ``bond_orders`` (chemical order) IN ADDITION to
+    ``bond_types`` (LAMMPS bond-type ids for the data-file Bonds section)."""
+    structure = make_structure(
+        water_atoms([1.0, 1.0, 1.0]),
+        bonds=water_bonds(0),
+        extra_arrays={
+            "bond_types": np.array([7, 8]),        # LAMMPS btype ids on an already-typed input
+            "bond_orders": np.array([1.0, 1.0]),   # chemical orders
+        },
+    )
+    result = lammps_typing(structure=structure)
+    typed = result["structure"]
+    assert typed.get_array("bond_types").tolist() == [7, 8]
+    assert "bond_orders" in typed.get_arraynames()
+    assert np.allclose(typed.get_array("bond_orders"), [1.0, 1.0])

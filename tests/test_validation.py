@@ -344,3 +344,20 @@ def test_output_filenames_and_primary_dump():
         ]
     )
     assert primary2["args"][4] == "b.txt"
+
+
+def test_dump_every_from_commands():
+    from aiida_lammps.validation.renderer import dump_every_from_commands
+
+    # no dump command -> None (caller falls back to the default rate)
+    assert dump_every_from_commands([_cmd("run", "100")]) is None
+    # the primary dump's every-arg (args[3]) is returned
+    commands = [
+        _cmd("dump", "d1", "all", "atom", "10", "a.txt"),
+        _cmd("dump", "aiida_traj", "all", "custom", "250", "traj.bin", "id", "x"),
+    ]
+    assert dump_every_from_commands(commands) == 250
+    # non-integer / non-positive every-args -> None
+    assert dump_every_from_commands([_cmd("dump", "d", "all", "atom", "x", "a.txt")]) is None
+    assert dump_every_from_commands([_cmd("dump", "d", "all", "atom", "0", "a.txt")]) is None
+    assert dump_every_from_commands([_cmd("dump", "d", "all", "atom")]) is None

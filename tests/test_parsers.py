@@ -1038,3 +1038,23 @@ def test_atom_type_labels_section_omitted_without_lammps_type():
     structure.append_atom(position=[1.0, 1.0, 1.0], symbols="H")
     content, _ = generate_lammps_structure(structure, "atomic")
     assert "Atom Type Labels" not in content
+
+
+def test_structure_bond_orders_prefers_bond_orders_over_bond_types():
+    """On a typed structure ``bond_types`` holds LAMMPS bond-type ids, NOT chemical
+    orders — the sidecar order map must read ``bond_orders`` when present and only
+    fall back to ``bond_types`` on legacy structures."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from aiida_lammps.parsers.base import LammpsBaseParser
+
+    structure = _typed_molecule()
+    parser = SimpleNamespace(node=SimpleNamespace(inputs=SimpleNamespace(structure=structure)))
+    # legacy: order from bond_types
+    assert LammpsBaseParser._structure_bond_orders(parser) == {(0, 1): 1, (1, 2): 2, (2, 3): 1}
+    # typed structure: bond_types = LAMMPS btype ids (e.g. 7, 8, 9), bond_orders = chemical order
+    structure.set_array("bond_types", np.array([7, 8, 9]))
+    structure.set_array("bond_orders", np.array([1, 1, 3], dtype=np.float64))
+    assert LammpsBaseParser._structure_bond_orders(parser) == {(0, 1): 1, (1, 2): 1, (2, 3): 3}

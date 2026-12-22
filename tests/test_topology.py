@@ -482,3 +482,14 @@ def test_canonical_key_kinds():
     assert topology.canonical_key("impropers", (0, 3, 1, 2)) == (0, 1, 2, 3)
     with pytest.raises(ValueError, match="unknown topology kind"):
         topology.canonical_key("bogus", (0, 1))
+
+
+def test_bond_orders_array_preferred_over_legacy_bond_types():
+    """``bond_orders`` (chemical order, written by typing) wins over the legacy
+    ``bond_types`` fallback; with neither, the default order 1 applies."""
+    s = make_structure(water_atoms([0, 0, 0]), bonds=water_bonds(0), bond_types=[5, 6])
+    assert topology._bond_orders(s, 2).tolist() == [5.0, 6.0]
+    s.set_array("bond_orders", np.array([1, 2], dtype=np.float64))
+    assert topology._bond_orders(s, 2).tolist() == [1.0, 2.0]
+    s2 = make_structure(water_atoms([0, 0, 0]), bonds=water_bonds(0))
+    assert topology._bond_orders(s2, 2).tolist() == [1.0, 1.0]

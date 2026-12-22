@@ -1306,6 +1306,13 @@ def _typing_impl(
             np.asarray(expanded_entries[kind], dtype=np.int64),
         )
         typed.set_array(topology.TOPOLOGY_TYPE_ARRAYS[kind], bonded_type_arrays[kind])
+    # keep the chemical bond orders separate from the LAMMPS bond-type ids
+    # written into ``bond_types`` above: readers that need the order (bond
+    # perception on re-typing, the trajectory bonds sidecar, the proto stream)
+    # read ``bond_orders`` first and only fall back to ``bond_types``
+    typed.set_array(
+        topology.BOND_ORDERS_ARRAY, np.asarray(inference.bond_orders, dtype=np.float64)
+    )
     potential = _make_potential(
         ff_name,
         potential_file,

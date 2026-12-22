@@ -235,7 +235,10 @@ class LammpsBaseParser(Parser):
     def _structure_bond_orders(self) -> dict:
         """(min, max) 0-based atom-index pair -> chemical bond order, from the
         calculation's input structure named arrays ``bonds`` (M, 2) +
-        ``bond_types`` (M,) (order defaults to 1 when bond_types is absent)."""
+        ``bond_orders`` (M,) when present (written by the typing step), falling
+        back to the legacy ``bond_types`` (M,) (order defaults to 1 when neither
+        is present). ``bond_types`` on a typed structure holds LAMMPS bond-type
+        ids, NOT orders — never read those as chemical orders."""
         out: dict = {}
         try:
             import numpy as np
@@ -247,11 +250,13 @@ class LammpsBaseParser(Parser):
             if "bonds" not in names:
                 return out
             bonds = np.asarray(structure.get_array("bonds"))
-            orders = (
-                np.asarray(structure.get_array("bond_types"))
-                if "bond_types" in names
-                else np.ones(len(bonds), dtype=int)
-            )
+            orders = None
+            for array_name in ("bond_orders", "bond_types"):
+                if array_name in names:
+                    orders = np.asarray(structure.get_array(array_name))
+                    break
+            if orders is None:
+                orders = np.ones(len(bonds), dtype=int)
             for (a, b), o in zip(bonds, orders):
                 key = (min(int(a), int(b)), max(int(a), int(b)))
                 out[key] = int(o)
@@ -309,8 +314,11 @@ class LammpsBaseParser(Parser):
         column is the LAMMPS *bond type id* (a force-field parameter index), not a
         chemical bond order — the proto ``bonds`` contract's third column is the
         order (1/2/3, 4=ionic) that the renderer draws as single/double/triple.
-        Orders are resolved per pair from the input structure's ``bonds`` /
-        ``bond_types`` named arrays; pairs not present there (bonds created during
+        Orders are resolved per pair from the input structure's ``bonds`` +
+        ``bond_orders`` named arrays (the typing step writes the chemical order
+        there, separate from ``bond_types`` which then holds LAMMPS bond-type
+        ids); legacy structures carry the order in ``bond_types``. Pairs not
+        present there (bonds created during
         a reactive run) get a geometric estimate from the first frame's distance
         using the same ratios as the client-side generator (bonds-gen-v2). Missing
         sidecar (e.g. atomic/MLIP runs, which have no bond list) -> no sidecar file.
