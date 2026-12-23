@@ -1534,6 +1534,62 @@ def test_avoid_double_integration_excludes_rigid_groups():
     assert avoid_double_integration(plain) == plain
 
 
+def test_avoid_double_integration_merges_nvt_into_rigid_nvt_all_rigid():
+    # rigid/CG default: rigid fix on `all` + nvt on `all` -> the thermostat must
+    # move onto the rigid bodies (rigid/nvt); aiida_mobile would be empty, so
+    # no empty-group fix is emitted (that combination froze the whole run)
+    from aiida_lammps.validation.renderer import avoid_double_integration
+
+    commands = [
+        {"command": "fix", "args": ["aiida_rigid", "all", "rigid", "molecule"]},
+        {"command": "fix", "args": ["aiida_md", "all", "nvt", "temp", "300.0", "300.0", "0.5"]},
+        {"command": "run", "args": ["200"]},
+    ]
+    out = avoid_double_integration(commands)
+    fix_rigid = next(e for e in out if e["command"] == "fix" and e["args"][0] == "aiida_rigid")
+    assert fix_rigid["args"] == [
+        "aiida_rigid", "all", "rigid/nvt", "molecule", "temp", "300.0", "300.0", "0.5",
+    ]
+    # no mobile group/fix at all when the rigid groups are `all`
+    assert not any(e["command"] == "group" for e in out)
+    assert not any(e["command"] == "fix" and e["args"][0] == "aiida_md" for e in out)
+    assert any(e["command"] == "run" for e in out)
+
+
+def test_avoid_double_integration_merges_nvt_partial_rigid_keeps_mobile():
+    # partial rigidity: rigid bodies get rigid/nvt, mobile atoms keep the nvt fix
+    from aiida_lammps.validation.renderer import avoid_double_integration
+
+    commands = [
+        {"command": "fix", "args": ["aiida_rigid", "aiida_water", "rigid", "molecule"]},
+        {"command": "fix", "args": ["aiida_md", "all", "nvt", "temp", "300.0", "300.0", "0.5"]},
+    ]
+    out = avoid_double_integration(commands)
+    fix_rigid = next(e for e in out if e["command"] == "fix" and e["args"][0] == "aiida_rigid")
+    assert fix_rigid["args"][:3] == ["aiida_rigid", "aiida_water", "rigid/nvt"]
+    assert fix_rigid["args"][3:] == ["molecule", "temp", "300.0", "300.0", "0.5"]
+    fix_md = next(e for e in out if e["command"] == "fix" and e["args"][0] == "aiida_md")
+    assert fix_md["args"][1] == "aiida_mobile"
+    grp = next(e for e in out if e["command"] == "group")
+    assert grp["args"] == ["aiida_mobile", "subtract", "all", "aiida_water"]
+
+
+def test_avoid_double_integration_merges_npt_into_rigid_npt():
+    from aiida_lammps.validation.renderer import avoid_double_integration
+
+    commands = [
+        {"command": "fix", "args": ["aiida_rigid", "all", "rigid", "molecule"]},
+        {"command": "fix", "args": ["aiida_md", "all", "npt", "temp", "300.0", "300.0", "0.5",
+                                    "iso", "1.0", "1.0", "0.5"]},
+    ]
+    out = avoid_double_integration(commands)
+    fix_rigid = next(e for e in out if e["command"] == "fix" and e["args"][0] == "aiida_rigid")
+    assert fix_rigid["args"] == [
+        "aiida_rigid", "all", "rigid/npt", "molecule",
+        "temp", "300.0", "300.0", "0.5", "iso", "1.0", "1.0", "0.5",
+    ]
+
+
 def test_move_labelmap_after_read():
     from aiida_lammps.validation.renderer import move_labelmap_after_read
 

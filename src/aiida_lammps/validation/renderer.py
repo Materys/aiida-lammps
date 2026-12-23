@@ -658,13 +658,24 @@ def expand_potential_coeff_commands(
 
 
 def avoid_double_integration(commands: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep the MD integrator fix off the rigid-body groups.
+    """Keep the MD integrator fix off the rigid-body groups — and thermostat the
+    rigid bodies themselves.
 
-    When a ``fix ... rigid ...`` is present (e.g. the ``rigid/water`` preset's
-    ``fix aiida_rigid <groups> rigid molecule``), an integrator fix on group
-    ``all`` would time-integrate those atoms twice ("One or more atoms are time
-    integrated more than once"). Rewrite such fixes to a generated
-    ``aiida_mobile`` group (``all`` minus the rigid groups).
+    When a ``fix ... rigid ...`` is present (e.g. the ``rigid/CG`` preset's
+    ``fix aiida_rigid all rigid molecule``), an integrator fix on group ``all``
+    would time-integrate those atoms twice ("One or more atoms are time
+    integrated more than once"). Two things are done instead:
+
+    - an ``nvt``/``npt`` fix on ``all`` is merged into the rigid fix as
+      ``rigid/nvt`` / ``rigid/npt`` (LAMMPS's rigid-body thermostat/barostat),
+      so rigid bodies are thermostatted too — otherwise, when the rigid groups
+      cover every atom (the rigid/CG default ``constraints=['all']``), the
+      separate integrator fix lands on an empty ``aiida_mobile`` group and the
+      whole system is frozen (constant TotEng/Temp);
+    - every other non-rigid fix on ``all`` is rewritten to a generated
+      ``aiida_mobile`` group (``all`` minus the rigid groups), as before. When
+      the rigid groups are ``all`` itself, ``aiida_mobile`` would be empty, so
+      the group and those fixes are dropped entirely.
     """
     rigid_groups: list[str] = []
     for e in commands:
@@ -677,23 +688,90 @@ def avoid_double_integration(commands: list[dict[str, Any]]) -> list[dict[str, A
             rigid_groups.extend(g for g in str(args[1]).split(",") if g)
     if not rigid_groups:
         return commands
-    out: list[dict[str, Any]] = []
+    all_rigid = "all" in rigid_groups
+
+    # thermostat/barostat fix on `all` to merge into the rigid fix (first one wins)
+    merged_style: str | None = None
+    merged_kwargs: list[str] = []
     for e in commands:
         args = e.get("args") or []
         if (
             e["command"] == "fix"
             and len(args) >= 3
             and args[1] == "all"
+            and str(args[2]) in ("nvt", "npt")
+        ):
+            merged_style = str(args[2])
+            merged_kwargs = _thermostat_kwargs(args)
+            break
+
+    out: list[dict[str, Any]] = []
+    group_emitted = False
+    for e in commands:
+        args = e.get("args") or []
+        if e["command"] == "fix" and len(args) >= 3 and str(args[2]).startswith("rigid"):
+            if merged_style is not None:
+                style = f"rigid/{merged_style}"
+                e = {
+                    "command": "fix",
+                    "args": [args[0], args[1], style, *args[3:], *merged_kwargs],
+                }
+            out.append(e)
+            continue
+        if (
+            e["command"] == "fix"
+            and len(args) >= 3
+            and args[1] == "all"
             and not str(args[2]).startswith("rigid")
         ):
-            out.append(
-                {
-                    "command": "group",
-                    "args": ["aiida_mobile", "subtract", "all", *rigid_groups],
-                }
-            )
+            if all_rigid:
+                # aiida_mobile would be empty: drop the fix (the rigid/nvt|npt
+                # fix above already integrates + thermostats every atom)
+                continue
+            if not group_emitted:
+                out.append(
+                    {
+                        "command": "group",
+                        "args": ["aiida_mobile", "subtract", "all", *rigid_groups],
+                    }
+                )
+                group_emitted = True
             e = {"command": "fix", "args": [args[0], "aiida_mobile", *args[2:]]}
         out.append(e)
+    return out
+
+
+# fix nvt/npt keyword arities: 3-value keywords and 1-value keywords, in the
+# order they may appear after the style token
+_THERMO_KW_ARITY = {
+    "temp": 3,
+    "iso": 3,
+    "aniso": 3,
+    "x": 3,
+    "y": 3,
+    "z": 3,
+    "couple": 1,
+    "dilate": 1,
+    "mol": 1,
+}
+
+
+def _thermostat_kwargs(args: list) -> list[str]:
+    """Extract the thermostat/barostat keyword args (``temp ...``, ``iso ...``,
+    ...) from an ``nvt``/``npt`` fix arg list (after id/group/style), preserving
+    order, for re-emission on a ``rigid/nvt``/``rigid/npt`` fix."""
+    out: list[str] = []
+    i = 3
+    while i < len(args):
+        kw = str(args[i])
+        arity = _THERMO_KW_ARITY.get(kw)
+        if arity is None:
+            i += 1
+            continue
+        vals = [str(v) for v in args[i + 1 : i + 1 + arity]]
+        if len(vals) == arity:
+            out.extend([kw, *vals])
+        i += 1 + arity
     return out
 
 
